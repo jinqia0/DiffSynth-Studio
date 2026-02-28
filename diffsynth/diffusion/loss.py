@@ -2,6 +2,51 @@ from .base_pipeline import BasePipeline
 import torch
 
 
+def FlowMatchSFTLossDualFlow(pipe: BasePipeline, **inputs):
+    """Loss function for WanMaskModelDualFlow with separate video and mask outputs."""
+    # Check required inputs
+    if "mask_latents" not in inputs:
+        raise ValueError("mask_latents is required but not provided in inputs")
+    if "mask_only" not in inputs:
+        raise ValueError("mask_only is required but not provided in inputs")
+
+    max_timestep_boundary = int(inputs.get("max_timestep_boundary", 1) * len(pipe.scheduler.timesteps))
+    min_timestep_boundary = int(inputs.get("min_timestep_boundary", 0) * len(pipe.scheduler.timesteps))
+
+    timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,))
+    timestep = pipe.scheduler.timesteps[timestep_id].to(dtype=pipe.torch_dtype, device=pipe.device)
+
+    loss = 0.0
+
+    # === Mask Noise ===
+    noise_mask = torch.randn_like(inputs["mask_latents"])
+    latents_mask = pipe.scheduler.add_noise(inputs["mask_latents"], noise_mask, timestep)
+    training_target_mask = pipe.scheduler.training_target(inputs["mask_latents"], noise_mask, timestep)
+
+    # === Video Noise (skip if mask_only is True) ===
+    noise_video = None
+    if not inputs["mask_only"]:
+        noise_video = torch.randn_like(inputs["input_latents"])
+        inputs["latents"] = pipe.scheduler.add_noise(inputs["input_latents"], noise_video, timestep)
+
+    # === Model Forward Pass ===
+    models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
+    video_pred, mask_pred = pipe.model_fn(**models, **inputs, timestep=timestep)
+
+    # === Video Loss ===
+    if not inputs["mask_only"] and video_pred is not None:
+        training_target_video = pipe.scheduler.training_target(inputs["input_latents"], noise_video, timestep)
+        loss_video = torch.nn.functional.mse_loss(video_pred.float(), training_target_video.float())
+        loss += loss_video
+
+    # === Mask Loss ===
+    loss_mask = torch.nn.functional.mse_loss(mask_pred.float(), training_target_mask.float())
+    loss += loss_mask
+
+    loss = loss * pipe.scheduler.training_weight(timestep)
+    return loss
+
+
 def FlowMatchSFTLoss(pipe: BasePipeline, **inputs):
     max_timestep_boundary = int(inputs.get("max_timestep_boundary", 1) * len(pipe.scheduler.timesteps))
     min_timestep_boundary = int(inputs.get("min_timestep_boundary", 0) * len(pipe.scheduler.timesteps))

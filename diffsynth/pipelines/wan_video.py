@@ -27,6 +27,8 @@ from ..models.wan_video_animate_adapter import WanAnimateAdapter
 from ..models.wan_video_mot import MotWanModel
 from ..models.wav2vec import WanS2VAudioEncoder
 from ..models.longcat_video_dit import LongCatVideoTransformer3DModel
+from ..models.wan_video_dit_mask_modulation import WanMaskModulationModel
+from ..models.wan_video_dit_mask_dualflow import WanMaskModelDualFlow
 
 
 class WanVideoPipeline(BasePipeline):
@@ -58,6 +60,8 @@ class WanVideoPipeline(BasePipeline):
             WanVideoUnit_PromptEmbedder(),
             WanVideoUnit_S2V(),
             WanVideoUnit_InputVideoEmbedder(),
+            WanVideoUnit_MaskVideoEmbedder(),  # Must be before MaskPreprocessor to process original mask
+            WanVideoUnit_MaskPreprocessor(),
             WanVideoUnit_ImageEmbedderVAE(),
             WanVideoUnit_ImageEmbedderCLIP(),
             WanVideoUnit_ImageEmbedderFused(),
@@ -180,6 +184,8 @@ class WanVideoPipeline(BasePipeline):
         # Prompt
         prompt: str,
         negative_prompt: Optional[str] = "",
+        # Mask
+        input_mask: torch.Tensor = None,
         # Image-to-video
         input_image: Optional[Image.Image] = None,
         # First-last-frame-to-video
@@ -263,6 +269,7 @@ class WanVideoPipeline(BasePipeline):
             "tea_cache_l1_thresh": tea_cache_l1_thresh, "tea_cache_model_id": tea_cache_model_id, "num_inference_steps": num_inference_steps,
         }
         inputs_shared = {
+            "input_mask": input_mask,
             "input_image": input_image,
             "end_image": end_image,
             "input_video": input_video, "denoising_strength": denoising_strength,
@@ -393,6 +400,157 @@ class WanVideoUnit_InputVideoEmbedder(PipelineUnit):
         else:
             latents = pipe.scheduler.add_noise(input_latents, noise, timestep=pipe.scheduler.timesteps[0])
             return {"latents": latents}
+
+
+
+class WanVideoUnit_MaskPreprocessor(PipelineUnit):
+    """
+    Preprocess input_mask to align with VAE-encoded latent dimensions using 3D average pooling.
+
+    Input: mask with shape (T, H, W), numpy array or tensor, value range [0, 1]
+    Output: mask with shape (B, C, f, h, w), tensor, value range [-1, 1]
+
+    The output dimensions (B, C, f, h, w) are aligned with VAE-encoded input_latents:
+    - B = 1 (batch size)
+    - C = 1 (single channel mask)
+    - f = (T + 3) // 4 (temporal downsampling with first-frame repeat)
+    - h = H // 8 (spatial downsampling by factor 8)
+    - w = W // 8 (spatial downsampling by factor 8)
+
+    Uses 3D average pooling to preserve temporal mask information across frames.
+    """
+    def __init__(self):
+        super().__init__(
+            input_params=("input_mask", "input_video", "num_frames", "height", "width"),
+            output_params=("input_mask",)
+        )
+
+    def process(self, pipe: WanVideoPipeline, input_mask, input_video, num_frames, height, width):
+        if input_mask is None:
+            return {}
+
+        # Convert numpy array to tensor if needed
+        if isinstance(input_mask, np.ndarray):
+            input_mask = torch.from_numpy(input_mask).float()
+        elif not isinstance(input_mask, torch.Tensor):
+            raise TypeError(f"input_mask must be numpy array or torch.Tensor, got {type(input_mask)}")
+
+        # Ensure float type
+        input_mask = input_mask.float()
+
+        # Check input shape
+        if input_mask.dim() != 3:
+            raise ValueError(f"input_mask must have 3 dimensions (T, H, W), got shape {input_mask.shape}")
+
+        T, H, W = input_mask.shape
+
+        # Validate dimensions match with video or specified dimensions
+        if input_video is not None:
+            expected_T = len(input_video)
+            if T != expected_T:
+                raise ValueError(f"input_mask temporal dimension {T} does not match input_video frames {expected_T}")
+        else:
+            # Use num_frames if no input_video
+            expected_T = num_frames
+            if T != expected_T:
+                raise ValueError(f"input_mask temporal dimension {T} does not match num_frames {expected_T}")
+
+        # Validate spatial dimensions
+        if H != height or W != width:
+            raise ValueError(f"input_mask spatial dimensions ({H}, {W}) do not match expected ({height}, {width})")
+
+        # Normalize from [0, 1] to [-1, 1]
+        input_mask = input_mask * 2.0 - 1.0
+
+        # Add batch and channel dimensions: (T, H, W) -> (1, 1, T, H, W)
+        input_mask = input_mask.unsqueeze(0).unsqueeze(0)
+
+        # Prepare for 3D pooling: replicate first frame to match VAE encoding behavior
+        # VAE encoding logic: out_T = (T + 3) // 4
+        # First frame is repeated 4 times before downsampling
+        first_frame = input_mask[:, :, 0:1, :, :]  # (1, 1, 1, H, W)
+
+        # Concatenate: [first_frame] * 3 + original mask
+        # This simulates VAE's first-frame-repeat behavior
+        padded_mask = torch.cat([first_frame, first_frame, first_frame, input_mask], dim=2)  # (1, 1, T+3, H, W)
+
+        # Get VAE upsampling factor (spatial downsampling ratio)
+        upsampling_factor = pipe.vae.upsampling_factor if pipe.vae is not None else 8
+
+        # 3D Average Pooling for spatio-temporal downsampling
+        # Kernel size: (4, 8, 8) for temporal stride=4, spatial stride=8
+        # This preserves temporal information by averaging over 4-frame windows
+        input_mask = torch.nn.functional.avg_pool3d(
+            padded_mask,
+            kernel_size=(4, upsampling_factor, upsampling_factor),
+            stride=(4, upsampling_factor, upsampling_factor),
+            padding=0
+        )  # (1, 1, (T+3)//4, H//8, W//8)
+
+        # Move to device and dtype (same as input_latents)
+        input_mask = input_mask.to(dtype=pipe.torch_dtype, device=pipe.device)
+
+        return {"input_mask": input_mask}
+
+
+
+class WanVideoUnit_MaskVideoEmbedder(PipelineUnit):
+    """
+    Embed mask tensor as video using VAE encoder.
+
+    This converts mask tensor (F, H, W) to latent space by:
+    1. Converting each mask frame to PIL Image (grayscale)
+    2. Converting grayscale to RGB by repeating channels
+    3. Using preprocess_video and VAE encode (same as video)
+
+    Input: mask with shape (F, H, W), tensor or numpy array, value range [0, 1]
+    Output: mask_latents with shape (B, C, f, h, w), same as video latents
+    """
+    def __init__(self):
+        super().__init__(
+            input_params=("input_mask", "tiled", "tile_size", "tile_stride"),
+            output_params=("mask_latents",),
+            onload_model_names=("vae",)
+        )
+
+    def process(self, pipe: WanVideoPipeline, input_mask, tiled, tile_size, tile_stride):
+        if input_mask is None:
+            return {}
+
+        # Convert numpy to tensor if needed
+        if isinstance(input_mask, np.ndarray):
+            input_mask = torch.from_numpy(input_mask).float()
+        elif not isinstance(input_mask, torch.Tensor):
+            raise TypeError(f"input_mask must be numpy array or torch.Tensor, got {type(input_mask)}")
+
+        # Ensure float type and correct value range [0, 255] for image conversion
+        input_mask = input_mask.float()
+        if input_mask.max() <= 1.0:
+            input_mask = input_mask * 255.0
+
+        # Convert each mask frame to PIL Image (grayscale -> RGB)
+        mask_images = []
+        for i in range(input_mask.shape[0]):
+            frame = input_mask[i].cpu().numpy().astype(np.uint8)
+            # Create grayscale PIL Image
+            img = Image.fromarray(frame, mode='L')
+            # Convert to RGB by repeating the single channel
+            img = img.convert('RGB')
+            mask_images.append(img)
+
+        pipe.load_models_to_device(self.onload_model_names)
+
+        # Preprocess as video (same process as input_video)
+        mask_video = pipe.preprocess_video(mask_images)
+        mask_latents = pipe.vae.encode(
+            mask_video,
+            device=pipe.device,
+            tiled=tiled,
+            tile_size=tile_size,
+            tile_stride=tile_stride
+        ).to(dtype=pipe.torch_dtype, device=pipe.device)
+
+        return {"mask_latents": mask_latents}
 
 
 
@@ -1133,6 +1291,7 @@ def model_fn_wan_video(
     latents: torch.Tensor = None,
     timestep: torch.Tensor = None,
     context: torch.Tensor = None,
+    input_mask: torch.Tensor = None,
     clip_feature: Optional[torch.Tensor] = None,
     y: Optional[torch.Tensor] = None,
     reference_latents = None,
@@ -1158,6 +1317,8 @@ def model_fn_wan_video(
     use_gradient_checkpointing_offload: bool = False,
     control_camera_latents_input = None,
     fuse_vae_embedding_in_latents: bool = False,
+    mask_latents: torch.Tensor = None,
+    mask_only: bool = False,
     **kwargs,
 ):
     if sliding_window_size is not None and sliding_window_stride is not None:
@@ -1195,6 +1356,33 @@ def model_fn_wan_video(
             longcat_latents=longcat_latents,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+        )
+
+    # WanMask
+    if isinstance(dit, WanMaskModulationModel) and input_mask is not None:
+        return model_fn_mask_modulation(
+            dit=dit,
+            latents=latents,
+            mask=input_mask,
+            timestep=timestep,
+            context=context,
+            clip_feature=clip_feature,
+            y=y,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+        )
+    if isinstance(dit, WanMaskModelDualFlow) and mask_latents is not None:
+        return model_fn_wan_mask_dualflow(
+            dit=dit,
+            latents=latents,
+            mask_latents=mask_latents,
+            timestep=timestep,
+            context=context,
+            clip_feature=clip_feature,
+            y=y,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+            mask_only=mask_only,  # Generate both video and mask for inference
         )
         
     # wan2.2 s2v
@@ -1523,3 +1711,56 @@ def model_fn_wans2v(
     # make compatible with wan video
     x = torch.cat([origin_ref_latents, x], dim=2)
     return x
+
+
+def model_fn_mask_modulation(
+    dit: WanMaskModulationModel,
+    latents: torch.Tensor = None,
+    mask: torch.Tensor = None,
+    timestep: torch.Tensor = None,
+    context: torch.Tensor = None,
+    clip_feature: Optional[torch.Tensor] = None,
+    y: Optional[torch.Tensor] = None,
+    use_gradient_checkpointing: bool = False,
+    use_gradient_checkpointing_offload: bool = False,
+):
+    output = dit(
+        latents,
+        mask,
+        timestep,
+        context,
+        clip_feature,
+        y,
+        use_gradient_checkpointing,
+        use_gradient_checkpointing_offload,
+    )
+
+    return output
+
+
+def model_fn_wan_mask_dualflow(
+    dit: WanMaskModelDualFlow,
+    latents: torch.Tensor = None,
+    mask_latents: torch.Tensor = None,
+    timestep: torch.Tensor = None,
+    context: torch.Tensor = None,
+    clip_feature: Optional[torch.Tensor] = None,
+    y: Optional[torch.Tensor] = None,
+    use_gradient_checkpointing: bool = False,
+    use_gradient_checkpointing_offload: bool = False,
+    mask_only: bool = True,
+    **kwargs,
+):
+    video_pred, mask_pred = dit(
+        x=latents,  # Use mask latents as input
+        mask_latents=mask_latents,
+        timestep=timestep,
+        context=context,
+        clip_feature=clip_feature,
+        y=y,
+        use_gradient_checkpointing=use_gradient_checkpointing,
+        use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+        mask_only=mask_only,
+    )
+    return video_pred, mask_pred
+
