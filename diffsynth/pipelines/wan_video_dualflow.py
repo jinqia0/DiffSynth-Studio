@@ -1,7 +1,21 @@
 import torch
+import os
+import pickle
 from tqdm import tqdm
 from .wan_video import WanVideoPipeline, ModelConfig
 from ..models.wan_video_dit_mask_dualflow import WanMaskModelDualFlow
+
+# Global configuration for unified directory structure
+# Base directory for all intermediate results
+BASE_INTERMEDIATE_DIR = "intermediate_results"
+# Experiment name (subfolder under BASE_INTERMEDIATE_DIR)
+# Examples: "training_lora_2", "inference_loss_0.1"
+EXPERIMENT_NAME = "inference_loss_0.1"
+# Whether to save intermediate results (set to False to disable)
+SAVE_INTERMEDIATE = True
+
+# For backward compatibility - deprecated, use SAVE_INTERMEDIATE and EXPERIMENT_NAME instead
+INFERENCE_SAVE_DIR = ""  # If non-empty string, overrides SAVE_INTERMEDIATE
 
 
 class WanVideoPipelineDualFlow(WanVideoPipeline):
@@ -48,9 +62,28 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         """Denoising loop for dual-flow model.
 
         Simultaneously denoises video and mask latents through separate branches.
+        Saves intermediate results if INFERENCE_SAVE_DIR is set.
         """
         self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
+
+        # Initialize save directory if specified
+        # Support both old (INFERENCE_SAVE_DIR) and new (SAVE_INTERMEDIATE/EXPERIMENT_NAME) APIs
+        save_intermediate = SAVE_INTERMEDIATE or (INFERENCE_SAVE_DIR != "")
+        if save_intermediate:
+            if INFERENCE_SAVE_DIR != "":
+                # Backward compatibility: use old API
+                save_dir = INFERENCE_SAVE_DIR
+                os.makedirs(save_dir, exist_ok=True)
+                print(f"Inference intermediate results will be saved to: {save_dir} (using deprecated INFERENCE_SAVE_DIR)")
+            else:
+                # New unified structure
+                save_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "saved_data")
+                viz_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "visualization")
+                os.makedirs(save_dir, exist_ok=True)
+                os.makedirs(viz_dir, exist_ok=True)
+                print(f"Inference intermediate results will be saved to: {save_dir}")
+                print(f"Visualization output will be saved to: {viz_dir}")
 
         for progress_id, timestep in enumerate(progress_bar_cmd(timestep_list)):
             # Switch DiT if necessary
@@ -66,7 +99,7 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
             if isinstance(self.dit, WanMaskModelDualFlow):
                 video_pred_posi, mask_pred_posi = self.dit(
                     x=video_latents,
-                    mask=mask_latents,
+                    mask_latents=mask_latents,
                     timestep=timestep,
                     context=context,
                     clip_feature=clip_feature,
@@ -98,7 +131,7 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                     if isinstance(self.dit, WanMaskModelDualFlow):
                         video_pred_nega, mask_pred_nega = self.dit(
                             x=video_latents,
-                            mask=mask_latents,
+                            mask_latents=mask_latents,
                             timestep=timestep,
                             context=context,
                             clip_feature=clip_feature,
@@ -128,6 +161,26 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
             else:
                 video_pred = video_pred_posi
                 mask_pred = mask_pred_posi
+
+            # Save intermediate results before stepping
+            if save_intermediate and mask_pred is not None:
+                # Compute predicted clean latent at timestep 0 (mask_latent_final)
+                # In flow matching: model predicts flow = noise - clean
+                # To recover clean: clean = noisy - sigma * flow
+                timestep_id_cpu = torch.argmin((self.scheduler.timesteps.cpu() - timestep.cpu()).abs())
+                sigma = self.scheduler.sigmas[timestep_id_cpu].to(dtype=self.torch_dtype, device=self.device)
+                mask_latent_final = mask_latents - sigma * mask_pred
+
+                data = {
+                    "step": progress_id,
+                    "timestep": timestep.detach().cpu(),
+                    "mask_pred": mask_pred.detach().cpu(),
+                    "mask_latents": mask_latents.detach().cpu(),
+                    "mask_latent_final": mask_latent_final.detach().cpu(),
+                }
+                save_path = os.path.join(save_dir, f"inference_step_{progress_id:04d}_timestep_{timestep.item():.1f}.pkl")
+                with open(save_path, "wb") as f:
+                    pickle.dump(data, f)
 
             # Scheduler step for video latents
             video_latents = self.scheduler.step(video_pred, timestep_list[progress_id], video_latents)
