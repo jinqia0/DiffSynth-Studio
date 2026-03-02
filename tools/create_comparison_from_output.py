@@ -218,11 +218,12 @@ def create_comparison_from_output(input_dir, output_path="comparison_grid.png", 
 
         axes[row_idx, 0].set_ylabel(
             label,
-            fontsize=10,
+            fontsize=11,
             rotation=0,
-            labelpad=40,
+            labelpad=45,
             ha='right',
-            va='center'
+            va='center',
+            fontweight='bold'
         )
 
         # Plot each column
@@ -232,6 +233,26 @@ def create_comparison_from_output(input_dir, output_path="comparison_grid.png", 
             else:
                 axes[row_idx, col_idx].text(0.5, 0.5, "N/A", ha='center', va='center', transform=axes[row_idx, col_idx].transAxes)
             axes[row_idx, col_idx].axis('off')
+
+        # Add step/timestep text annotation on the first image for better visibility
+        if 'mask_latents_original' in data['images']:
+            text_str = f"Step {step}"
+            if timestep is not None:
+                text_str += f"\nT={timestep:.1f}"
+            axes[row_idx, 0].text(
+                5, 20, text_str,
+                color='white',
+                fontsize=9,
+                fontweight='bold',
+                ha='left',
+                va='top',
+                bbox=dict(
+                    boxstyle='round,pad=0.3',
+                    facecolor='black',
+                    edgecolor='none',
+                    alpha=0.6
+                )
+            )
 
     plt.tight_layout()
 

@@ -216,14 +216,15 @@ def create_comparison_plot(data_by_step, output_dir, filename="comparison_grid.p
         step = data['step']
         timestep = data['timestep'].item() if hasattr(data['timestep'], 'item') else data['timestep']
 
-        # Set row label (step and timestep)
+        # Set row label (step and timestep) - more prominent
         axes[row_idx, 0].set_ylabel(
             f"Step {step}\nT={timestep:.1f}",
-            fontsize=10,
+            fontsize=11,
             rotation=0,
-            labelpad=40,
+            labelpad=45,
             ha='right',
-            va='center'
+            va='center',
+            fontweight='bold'
         )
 
         # Plot each column
@@ -231,6 +232,25 @@ def create_comparison_plot(data_by_step, output_dir, filename="comparison_grid.p
             if data_type in data['images']:
                 axes[row_idx, col_idx].imshow(data['images'][data_type])
             axes[row_idx, col_idx].axis('off')
+
+        # Add step/timestep text annotation on the first image for better visibility
+        if 'mask_pred' in data['images']:
+            # Position text at top-left corner of the image
+            text_str = f"Step {step}\nTimestep: {timestep:.1f}"
+            axes[row_idx, 0].text(
+                5, 20, text_str,
+                color='white',
+                fontsize=9,
+                fontweight='bold',
+                ha='left',
+                va='top',
+                bbox=dict(
+                    boxstyle='round,pad=0.3',
+                    facecolor='black',
+                    edgecolor='none',
+                    alpha=0.6
+                )
+            )
 
     plt.tight_layout()
 
