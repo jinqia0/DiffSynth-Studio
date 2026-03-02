@@ -14,9 +14,6 @@ EXPERIMENT_NAME = "inference_loss_0.1"
 # Whether to save intermediate results (set to False to disable)
 SAVE_INTERMEDIATE = True
 
-# For backward compatibility - deprecated, use SAVE_INTERMEDIATE and EXPERIMENT_NAME instead
-INFERENCE_SAVE_DIR = ""  # If non-empty string, overrides SAVE_INTERMEDIATE
-
 
 class WanVideoPipelineDualFlow(WanVideoPipeline):
     """Pipeline for WanMaskModelDualFlow that generates both video and mask.
@@ -62,28 +59,19 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         """Denoising loop for dual-flow model.
 
         Simultaneously denoises video and mask latents through separate branches.
-        Saves intermediate results if INFERENCE_SAVE_DIR is set.
+        Saves intermediate results if SAVE_INTERMEDIATE is True.
         """
         self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
 
         # Initialize save directory if specified
-        # Support both old (INFERENCE_SAVE_DIR) and new (SAVE_INTERMEDIATE/EXPERIMENT_NAME) APIs
-        save_intermediate = SAVE_INTERMEDIATE or (INFERENCE_SAVE_DIR != "")
-        if save_intermediate:
-            if INFERENCE_SAVE_DIR != "":
-                # Backward compatibility: use old API
-                save_dir = INFERENCE_SAVE_DIR
-                os.makedirs(save_dir, exist_ok=True)
-                print(f"Inference intermediate results will be saved to: {save_dir} (using deprecated INFERENCE_SAVE_DIR)")
-            else:
-                # New unified structure
-                save_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "saved_data")
-                viz_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "visualization")
-                os.makedirs(save_dir, exist_ok=True)
-                os.makedirs(viz_dir, exist_ok=True)
-                print(f"Inference intermediate results will be saved to: {save_dir}")
-                print(f"Visualization output will be saved to: {viz_dir}")
+        if SAVE_INTERMEDIATE:
+            save_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "saved_data")
+            viz_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "visualization")
+            os.makedirs(save_dir, exist_ok=True)
+            os.makedirs(viz_dir, exist_ok=True)
+            print(f"Inference intermediate results will be saved to: {save_dir}")
+            print(f"Visualization output will be saved to: {viz_dir}")
 
         for progress_id, timestep in enumerate(progress_bar_cmd(timestep_list)):
             # Switch DiT if necessary
@@ -106,7 +94,6 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                     y=y,
                     use_gradient_checkpointing=use_gradient_checkpointing,
                     use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-                    mask_only=False,
                 )
             else:
                 # Fallback to standard model
@@ -138,7 +125,6 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                             y=y,
                             use_gradient_checkpointing=use_gradient_checkpointing,
                             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-                            mask_only=False,
                         )
                     else:
                         video_pred_nega = self.model_fn(
@@ -163,7 +149,7 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                 mask_pred = mask_pred_posi
 
             # Save intermediate results before stepping
-            if save_intermediate and mask_pred is not None:
+            if SAVE_INTERMEDIATE and mask_pred is not None:
                 # Compute predicted clean latent at timestep 0 (mask_latent_final)
                 # In flow matching: model predicts flow = noise - clean
                 # To recover clean: clean = noisy - sigma * flow
@@ -249,7 +235,6 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         sigma_shift=5.0,
         sliding_window_size=None,
         sliding_window_stride=None,
-        mask_only=False,
         **kwargs
     ):
         """Generate video and mask using dual-flow architecture.
@@ -268,13 +253,11 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
             tile_size: Tile size for tiled processing (time, height, width)
             tile_stride: Tile stride for tiled processing
             progress_bar_cmd: Progress bar function
-            mask_only: If True, only return video (backward compatible)
 
         Returns:
-            If mask_only=False: (video, mask) tuple
+            Tuple of (video, mask):
                 - video: (T, 3, H, W) tensor in range [-1, 1]
                 - mask: (T, 3, H, W) tensor in range [-1, 1] (3-channel RGB format)
-            If mask_only=True: video only (backward compatible)
         """
         # Scheduler
         self.scheduler.set_timesteps(num_inference_steps, denoising_strength=1.0, shift=sigma_shift)
@@ -410,11 +393,7 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
 
         self.load_models_to_device([])
 
-        # Return based on mask_only flag
-        if mask_only:
-            return video
-        else:
-            return video, mask
+        return video, mask
 
     @staticmethod
     def from_pretrained(
