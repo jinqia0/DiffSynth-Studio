@@ -1,6 +1,8 @@
 import torch
 import numpy as np
 from PIL import Image
+import csv
+import argparse
 from diffsynth.utils.data import save_video
 from diffsynth.pipelines.wan_video_dualflow import WanVideoPipelineDualFlow, ModelConfig
 from diffsynth.models.wan_video_dit_mask_dualflow import WanMaskModelDualFlow
@@ -108,65 +110,249 @@ def load_mask_dualflow_pipeline(
     return pipe
 
 
-# ============================================================================
-# Load pipeline
-# ============================================================================
-checkpoint_path = "/home/hadoop-mtaigc-live/mhi/DiffSynth-Studio/models/train/Wan2.1-T2V-1.3B-MaskDualFlow_lora-new/step-2400.safetensors"
+def load_mask_from_npz(mask_path, num_frames=None, height=None, width=None):
+    """Load mask frames from npz file and convert to tensor format.
 
-pipe = load_mask_dualflow_pipeline(
-    torch_dtype=torch.bfloat16,
-    device="cuda:0",
-    checkpoint_path=checkpoint_path,
-)
+    Args:
+        mask_path: Path to .npz file containing mask frames
+        num_frames: Number of frames to use (None to use all frames)
+        height: Target height (None to use original height)
+        width: Target width (None to use original width)
 
-# ============================================================================
-# Inference settings
-# ============================================================================
-PROMPT = "In a medium shot taken from a low angle and front view, a man in a green blazer over a black shirt and glasses, with short hair, stands on the left side of the table. The woman, wearing a black blouse and having long hair, stands on the right side of the table. The table, covered with a white tablecloth, has various items including bottles, a plate with food, and a bowl. The man and woman turn to face each other and begin clapping. They then turn back to face the camera and continue clapping. The woman starts speaking while the man listens attentively. The woman gestures with her hands as she talks, and the man remains attentive. The setting is an indoor studio with large windows revealing a view of greenery outside, and the lighting is bright and natural, coming from the large windows. Use a static shot."
+    Returns:
+        mask_tensor: Tensor of shape (T, H, W) with values in [0, 1]
+    """
+    data = np.load(mask_path)
 
-NEGATIVE_PROMPT = "overly saturated, overexposed, static, blurry details, subtitles, style, work, painting, frame, still, overall gray, worst quality, low quality, JPEG compression artifacts, ugly, deformed, extra fingers, poorly drawn hands, poorly drawn face, distorted, disfigured, misshapen limbs, fused fingers, static shot, cluttered background, three legs, many people in background, walking backwards"
+    # Get all frame keys sorted
+    frame_keys = sorted([k for k in data.keys() if k.startswith('frame_')])
 
-# Inference
-video, mask_output = pipe(
-    prompt=PROMPT,
-    negative_prompt=NEGATIVE_PROMPT,
-    height=480,
-    width=832,
-    num_frames=65,
-    num_inference_steps=50,
-    cfg_scale=5.0,
-    seed=0,
-    tiled=True,
-    use_gradient_checkpointing=True,
-    use_gradient_checkpointing_offload=True,
-    mask_only=False,
-)
+    if num_frames is None:
+        num_frames = len(frame_keys)
 
-# ============================================================================
-# Save outputs
-# ============================================================================
-print("\nSaving outputs...")
+    # Load frames
+    frames = []
+    for i in range(min(num_frames, len(frame_keys))):
+        frame = data[frame_keys[i]]
+        # Normalize to [0, 1] if not already
+        if frame.max() > 1:
+            frame = frame.astype(np.float32) / 255.0
+        else:
+            frame = frame.astype(np.float32)
+        frames.append(frame)
 
-# Save video
-video_frames = video.float().permute(1, 2, 3, 0).cpu().numpy()  # (C,T,H,W) -> (T,H,W,C)
-video_frames = ((video_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
-save_video(video_frames, "video_Wan2.1-T2V-1.3B-MaskDualFlow.mp4", fps=15, quality=5)
-print(f"Video saved: video_Wan2.1-T2V-1.3B-MaskDualFlow.mp4")
+    # Stack frames: (T, H, W)
+    mask_tensor = np.stack(frames, axis=0)
 
-# Save mask video
-# Save raw mask_output for debugging in case video saving fails
-print(f"mask_output shape: {mask_output.shape}, dtype: {mask_output.dtype}")
-np.save("mask_output_raw.npy", mask_output.cpu().float().numpy())
-print(f"Raw mask saved: mask_output_raw.npy (shape: {mask_output.shape})")
-# mask is now (3, T, H, W), permute to (T, H, W, 3) for video saving (same as video)
-mask_frames = mask_output.permute(1, 2, 3, 0).float().cpu().numpy()
-mask_frames = ((mask_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
-save_video(mask_frames, "mask_Wan2.1-T2V-1.3B-MaskDualFlow.mp4", fps=15, quality=5)
-print(f"Mask saved: mask_Wan2.1-T2V-1.3B-MaskDualFlow.mp4")
+    # Resize if needed
+    if height is not None or width is not None:
+        orig_h, orig_w = mask_tensor.shape[1], mask_tensor.shape[2]
+        target_h = height if height is not None else orig_h
+        target_w = width if width is not None else orig_w
 
-# Save first frame mask (now RGB format: 3, T, H, W -> select frame at index 1 -> 3, H, W)
-mask_first_frame = ((mask_output[:, 0, :, :].cpu().float().permute(1, 2, 0) + 1) * 127.5).clip(0, 255).numpy().astype(np.uint8)
-Image.fromarray(mask_first_frame).save("mask_first_frame_Wan2.1-T2V-1.3B-MaskDualFlow.png")
-print(f"First frame mask saved: mask_first_frame_Wan2.1-T2V-1.3B-MaskDualFlow.png")
+        if orig_h != target_h or orig_w != target_w:
+            from torchvision.transforms import functional as F
+            mask_tensor = torch.from_numpy(mask_tensor).unsqueeze(1)  # (T, 1, H, W)
+            mask_tensor = F.resize(mask_tensor, (target_h, target_w), antialias=True)
+            mask_tensor = mask_tensor.squeeze(1).numpy()  # (T, H, W)
 
-print("\nDone!")
+    return torch.from_numpy(mask_tensor).float()
+
+
+def mask_to_latents(mask_tensor, pipe, tiled=True, tile_size=(30, 52), tile_stride=(15, 26)):
+    """Convert mask tensor to latents using VAE encoder.
+
+    Args:
+        mask_tensor: Mask tensor of shape (T, H, W) with values in [0, 1]
+        pipe: WanVideoPipelineDualFlow instance
+        tiled: Whether to use tiled VAE encoding
+        tile_size: Tile size for tiled processing
+        tile_stride: Tile stride for tiled processing
+
+    Returns:
+        mask_latents: Mask latents of shape (B, C, T, H, W)
+    """
+    # Convert mask tensor to list of PIL Images
+    mask_images = []
+    for i in range(mask_tensor.shape[0]):
+        frame = mask_tensor[i].cpu().numpy()
+        # Convert to grayscale PIL Image
+        img = Image.fromarray((frame * 255).astype(np.uint8), mode='L')
+        # Convert to RGB by repeating the single channel
+        img = img.convert('RGB')
+        mask_images.append(img)
+
+    # Load VAE to device
+    pipe.load_models_to_device(['vae'])
+
+    # Encode mask using VAE
+    mask_video = pipe.preprocess_video(mask_images)
+    mask_latents = pipe.vae.encode(
+        mask_video,
+        device=pipe.device,
+        tiled=tiled,
+        tile_size=tile_size,
+        tile_stride=tile_stride
+    ).to(dtype=pipe.torch_dtype, device=pipe.device)
+
+    return mask_latents
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Wan2.1-T2V-1.3B-MaskDualFlow Inference with Mask Latent Conditioning")
+    parser.add_argument("--checkpoint_path", type=str,
+                        default="/home/hadoop-mtaigc-live/mhi/DiffSynth-Studio/models/train/Wan2.1-T2V-1.3B-MaskDualFlow_lora-latent-0.1/20260302_165928/step-3000.safetensors",
+                        help="Path to LoRA checkpoint")
+    parser.add_argument("--device", type=str, default="cuda:0", help="Device to use")
+    parser.add_argument("--csv_path", type=str,
+                        default="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-mtaigc-live/jinqiao02/mhi/DiffSynth-Studio/data/dataset_mask/metadata.csv",
+                        help="Path to CSV file with video, mask, and prompt columns")
+    parser.add_argument("--csv_row", type=int, default=1, help="Row index in CSV (0-based, excluding header)")
+    parser.add_argument("--use_mask_latent_cond", action="store_true",
+                        help="Use existing mask latent as conditioning (with noise added)")
+    parser.add_argument("--mask_latent_scale", type=float, default=None,
+                        help="Scale factor for mask latents before VAE decoding (applied at output). "
+                             "If None, no scaling is applied. Default: None")
+    parser.add_argument("--mask_latent_cond_scale", type=float, default=1.0,
+                        help="Scale factor for mask_latent_cond before adding noise (applied at input). "
+                             "Use values like 0.1 to reduce conditioning strength. Default: 1.0")
+    parser.add_argument("--height", type=int, default=480, help="Video height")
+    parser.add_argument("--width", type=int, default=832, help="Video width")
+    parser.add_argument("--num_frames", type=int, default=81, help="Number of frames")
+    parser.add_argument("--num_inference_steps", type=int, default=50, help="Number of inference steps")
+    parser.add_argument("--cfg_scale", type=float, default=1.0, help="Classifier-free guidance scale")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed")
+    parser.add_argument("--use_gradient_checkpointing", action="store_true", help="Use gradient checkpointing")
+    parser.add_argument("--use_gradient_checkpointing_offload", action="store_true",
+                        help="Use gradient checkpointing with CPU offload")
+    parser.add_argument("--tiled", action="store_true", default=True, help="Use tiled VAE decoding")
+    parser.add_argument("--output_prefix", type=str, default="test",
+                        help="Prefix for output filenames")
+    parser.add_argument("--experiment_name", type=str, default="",
+                        help="Experiment name for saving intermediate results. "
+                             "If empty, intermediate results will not be saved. "
+                             "If set, results will be saved to {base_intermediate_dir}/{experiment_name}/")
+    parser.add_argument("--base_intermediate_dir", type=str, default="intermediate_results",
+                        help="Base directory for saving intermediate results")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    # ============================================================================
+    # Load pipeline
+    # ============================================================================
+    print(f"Loading pipeline with checkpoint: {args.checkpoint_path}")
+    pipe = load_mask_dualflow_pipeline(
+        torch_dtype=torch.bfloat16,
+        device=args.device,
+        checkpoint_path=args.checkpoint_path,
+    )
+
+    # ============================================================================
+    # Load data from CSV
+    # ============================================================================
+    print(f"\nLoading data from CSV: {args.csv_path}, row: {args.csv_row}")
+    with open(args.csv_path, 'r') as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        if args.csv_row >= len(rows):
+            raise ValueError(f"CSV row {args.csv_row} out of range (total rows: {len(rows)})")
+        row = rows[args.csv_row]
+
+    video_path = row['video']
+    mask_path = row['input_mask']
+    prompt = row['prompt']
+
+    print(f"Video: {video_path}")
+    print(f"Mask: {mask_path}")
+    print(f"Prompt: {prompt}")
+
+    # ============================================================================
+    # Prepare mask latent conditioning (if enabled)
+    # ============================================================================
+    mask_latent_cond = None
+    if args.use_mask_latent_cond:
+        print(f"\nLoading mask from {mask_path}...")
+        mask_tensor = load_mask_from_npz(
+            mask_path,
+            num_frames=args.num_frames,
+            height=args.height,
+            width=args.width
+        )
+        print(f"Mask tensor shape: {mask_tensor.shape}")
+
+        print("Converting mask to latents...")
+        mask_latent_cond = mask_to_latents(mask_tensor, pipe, tiled=args.tiled)
+        print(f"Mask latent conditioning shape: {mask_latent_cond.shape}")
+        print(f"Mask latent cond scale: {args.mask_latent_cond_scale} (will be applied in pipeline)")
+
+    # ============================================================================
+    # Inference
+    # ============================================================================
+    print("\nRunning inference...")
+    print(f"Parameters:")
+    print(f"  - cfg_scale: {args.cfg_scale}")
+    print(f"  - num_inference_steps: {args.num_inference_steps}")
+    print(f"  - seed: {args.seed}")
+    print(f"  - mask_latent_cond: {'Enabled' if mask_latent_cond is not None else 'Disabled'}")
+    print(f"  - mask_latent_cond_scale: {args.mask_latent_cond_scale}")
+    print(f"  - mask_latent_scale: {args.mask_latent_scale}")
+    print(f"  - experiment_name: {args.experiment_name if args.experiment_name else 'None (intermediate results disabled)'}")
+
+    negative_prompt = "overly saturated, overexposed, static, blurry details, subtitles, style, work, painting, frame, still, overall gray, worst quality, low quality, JPEG compression artifacts, ugly, deformed, extra fingers, poorly drawn hands, poorly drawn face, distorted, disfigured, misshapen limbs, fused fingers, static shot, cluttered background, three legs, many people in background, walking backwards"
+
+    video, mask_output = pipe(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        height=args.height,
+        width=args.width,
+        num_frames=args.num_frames,
+        num_inference_steps=args.num_inference_steps,
+        cfg_scale=args.cfg_scale,
+        seed=args.seed,
+        tiled=args.tiled,
+        use_gradient_checkpointing=args.use_gradient_checkpointing,
+        use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
+        mask_latent_cond=mask_latent_cond,
+        mask_latent_cond_scale=args.mask_latent_cond_scale,
+        mask_latent_scale=args.mask_latent_scale,
+        base_intermediate_dir=args.base_intermediate_dir,
+        experiment_name=args.experiment_name,
+    )
+
+    # ============================================================================
+    # Save outputs
+    # ============================================================================
+    print("\nSaving outputs...")
+
+    # Save video
+    video_frames = video.float().permute(1, 2, 3, 0).cpu().numpy()  # (C,T,H,W) -> (T,H,W,C)
+    video_frames = ((video_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+    video_output_path = f"{args.output_prefix}_video.mp4"
+    save_video(video_frames, video_output_path, fps=15, quality=5)
+    print(f"Video saved: {video_output_path}")
+
+    # Save mask video
+    print(f"mask_output shape: {mask_output.shape}, dtype: {mask_output.dtype}")
+    mask_raw_path = f"{args.output_prefix}_mask_raw.npy"
+    np.save(mask_raw_path, mask_output.cpu().float().numpy())
+    print(f"Raw mask saved: {mask_raw_path}")
+
+    # Note: mask_latent_scale is already applied in the pipeline before VAE decoding
+    # So mask_output is already the scaled version if mask_latent_scale was set
+    # mask is (3, T, H, W), permute to (T, H, W, 3) for video saving
+    mask_frames = mask_output.permute(1, 2, 3, 0).float().cpu().numpy()
+    mask_frames = ((mask_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+    mask_video_path = f"{args.output_prefix}_mask.mp4"
+    save_video(mask_frames, mask_video_path, fps=15, quality=5)
+    print(f"Mask video saved: {mask_video_path}")
+
+    # Save first frame mask
+    mask_first_frame = ((mask_output[:, 0, :, :].cpu().float().permute(1, 2, 0) + 1) * 127.5).clip(0, 255).numpy().astype(np.uint8)
+    mask_first_frame_path = f"{args.output_prefix}_mask_first_frame.png"
+    Image.fromarray(mask_first_frame).save(mask_first_frame_path)
+    print(f"First frame mask saved: {mask_first_frame_path}")
+
+    print("\nDone!")
