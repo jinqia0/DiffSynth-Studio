@@ -210,12 +210,18 @@ def parse_args():
     parser.add_argument("--csv_row", type=int, default=1, help="Row index in CSV (0-based, excluding header)")
     parser.add_argument("--use_mask_latent_cond", action="store_true",
                         help="Use existing mask latent as conditioning (with noise added)")
-    parser.add_argument("--mask_latent_scale", type=float, default=None,
+    parser.add_argument("--mask_latent_scale", type=float, default=10.0,
                         help="Scale factor for mask latents before VAE decoding (applied at output). "
                              "If None, no scaling is applied. Default: None")
-    parser.add_argument("--mask_latent_cond_scale", type=float, default=1.0,
+    parser.add_argument("--mask_latent_cond_scale", type=float, default=0.1,
                         help="Scale factor for mask_latent_cond before adding noise (applied at input). "
-                             "Use values like 0.1 to reduce conditioning strength. Default: 1.0")
+                             "Use values like 0.1 to reduce conditioning strength. Default: 0.1")
+    parser.add_argument("--mask_denoising_start_step", type=int, default=None,
+                        help="Timestep index to start mask denoising from. If None (default) and "
+                             "mask_latent_cond is provided, defaults to 1 (skip first timestep). "
+                             "If mask_latent_cond is None, defaults to 0 (start from beginning). "
+                             "This controls how many initial timesteps to skip in the denoising loop "
+                             "for mask latents. Must be less than num_inference_steps.")
     parser.add_argument("--height", type=int, default=480, help="Video height")
     parser.add_argument("--width", type=int, default=832, help="Video width")
     parser.add_argument("--num_frames", type=int, default=81, help="Number of frames")
@@ -298,6 +304,7 @@ if __name__ == "__main__":
     print(f"  - seed: {args.seed}")
     print(f"  - mask_latent_cond: {'Enabled' if mask_latent_cond is not None else 'Disabled'}")
     print(f"  - mask_latent_cond_scale: {args.mask_latent_cond_scale}")
+    print(f"  - mask_denoising_start_step: {args.mask_denoising_start_step if args.mask_denoising_start_step is not None else 'Auto'}")
     print(f"  - mask_latent_scale: {args.mask_latent_scale}")
     print(f"  - experiment_name: {args.experiment_name if args.experiment_name else 'None (intermediate results disabled)'}")
 
@@ -317,6 +324,7 @@ if __name__ == "__main__":
         use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
         mask_latent_cond=mask_latent_cond,
         mask_latent_cond_scale=args.mask_latent_cond_scale,
+        mask_denoising_start_step=args.mask_denoising_start_step,
         mask_latent_scale=args.mask_latent_scale,
         base_intermediate_dir=args.base_intermediate_dir,
         experiment_name=args.experiment_name,

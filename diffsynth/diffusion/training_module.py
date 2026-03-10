@@ -7,25 +7,25 @@ from peft import LoraConfig, inject_adapter_in_model
 class DiffusionTrainingModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        
-        
+
+
     def to(self, *args, **kwargs):
         for name, model in self.named_children():
             model.to(*args, **kwargs)
         return self
-        
-        
+
+
     def trainable_modules(self):
         trainable_modules = filter(lambda p: p.requires_grad, self.parameters())
         return trainable_modules
-    
-    
+
+
     def trainable_param_names(self):
         trainable_param_names = list(filter(lambda named_param: named_param[1].requires_grad, self.named_parameters()))
         trainable_param_names = set([named_param[0] for named_param in trainable_param_names])
         return trainable_param_names
-    
-    
+
+
     def add_lora_to_model(self, model, target_modules, lora_rank, lora_alpha=None, upcast_dtype=None):
         if lora_alpha is None:
             lora_alpha = lora_rank
@@ -62,8 +62,8 @@ class DiffusionTrainingModule(torch.nn.Module):
                 state_dict_[name] = param
             state_dict = state_dict_
         return state_dict
-    
-    
+
+
     def transfer_data_to_device(self, data, device, torch_float_dtype=None):
         if data is None:
             return data
@@ -83,7 +83,7 @@ class DiffusionTrainingModule(torch.nn.Module):
             return data
         else:
             return data
-    
+
     def parse_vram_config(self, fp8=False, offload=False, device="cpu"):
         if fp8:
             return {
@@ -110,7 +110,7 @@ class DiffusionTrainingModule(torch.nn.Module):
             }
         else:
             return {}
-    
+
     def parse_model_configs(self, model_paths, model_id_with_origin_paths, fp8_models=None, offload_models=None, device="cpu"):
         fp8_models = [] if fp8_models is None else fp8_models.split(",")
         offload_models = [] if offload_models is None else offload_models.split(",")
@@ -135,7 +135,7 @@ class DiffusionTrainingModule(torch.nn.Module):
                 config = self.parse_path_or_model_id(model_id_with_origin_path)
                 model_configs.append(ModelConfig(model_id=config.model_id, origin_file_pattern=config.origin_file_pattern, **vram_config))
         return model_configs
-    
+
 
     def parse_path_or_model_id(self, model_id_with_origin_path, default_value=None):
         if model_id_with_origin_path is None:
@@ -144,7 +144,7 @@ class DiffusionTrainingModule(torch.nn.Module):
             return ModelConfig(path=model_id_with_origin_path)
         else:
             if ":" not in model_id_with_origin_path:
-                raise ValueError(f"Failed to parse model config: {model_id_with_origin_path}. This is neither a valid path nor in the format of `model_id/origin_file_pattern`.")
+                raise ValueError(f"Failed to parse model config: {model_id_with_origin_path}. This is neither a valid path nor in format of `model_id/origin_file_pattern`.")
             split_id = model_id_with_origin_path.rfind(":")
             model_id = model_id_with_origin_path[:split_id]
             origin_file_pattern = model_id_with_origin_path[split_id + 1:]
@@ -176,7 +176,7 @@ class DiffusionTrainingModule(torch.nn.Module):
                     name_prefix=module_name,
                 )
         return lora_target_modules
-    
+
 
     def parse_lora_target_modules(self, model, lora_target_modules):
         if lora_target_modules == "":
@@ -198,18 +198,18 @@ class DiffusionTrainingModule(torch.nn.Module):
     ):
         # Scheduler
         pipe.scheduler.set_timesteps(1000, training=True)
-        
+
         # Freeze untrainable models
         pipe.freeze_except([] if trainable_models is None else trainable_models.split(","))
-        
+
         # Preset LoRA
         if preset_lora_path is not None:
             pipe.load_lora(getattr(pipe, preset_lora_model), preset_lora_path)
-        
+
         # FP8
         # FP8 relies on a model-specific memory management scheme.
         # It is delegated to the subclass.
-        
+
         # Add LoRA to the base models
         if lora_base_model is not None and not task.endswith(":data_process"):
             if (not hasattr(pipe, lora_base_model)) or getattr(pipe, lora_base_model) is None:
@@ -230,7 +230,6 @@ class DiffusionTrainingModule(torch.nn.Module):
                     print(f"Warning, LoRA key mismatch! Unexpected keys in LoRA checkpoint: {load_result[1]}")
             setattr(pipe, lora_base_model, model)
 
-
     def split_pipeline_units(self, task, pipe, trainable_models=None, lora_base_model=None):
         models_require_backward = []
         if trainable_models is not None:
@@ -242,7 +241,7 @@ class DiffusionTrainingModule(torch.nn.Module):
         elif task.endswith(":train"):
             pipe.units, _ = pipe.split_pipeline_units(models_require_backward)
         return pipe
-    
+
     def parse_extra_inputs(self, data, extra_inputs, inputs_shared):
         controlnet_keys_map = (
             ("blockwise_controlnet_", "blockwise_controlnet_inputs",),

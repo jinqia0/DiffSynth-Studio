@@ -13,7 +13,7 @@ def FlowMatchSFTLossDualFlow(pipe: BasePipeline, **inputs):
     timestep = pipe.scheduler.timesteps[timestep_id].to(dtype=pipe.torch_dtype, device=pipe.device)
 
     noise_mask = torch.randn_like(inputs["mask_latents"])
-    inputs["mask_latents"] = pipe.scheduler.add_noise(inputs["mask_latents"] * 0.1, noise_mask, timestep)
+    inputs["mask_latents"] = pipe.scheduler.add_noise(inputs["mask_latents"], noise_mask, timestep)
     training_target_mask = pipe.scheduler.training_target(inputs["mask_latents"], noise_mask, timestep)
 
     inputs["latents"] = None
@@ -53,7 +53,7 @@ class FlowMatchSFTLossDualFlowWithSave:
     BASE_INTERMEDIATE_DIR = "intermediate_results"
     # Experiment name (subfolder under BASE_INTERMEDIATE_DIR)
     # Examples: "training_lora_2", "inference_loss_0.1"
-    EXPERIMENT_NAME = "training_lora_2"
+    EXPERIMENT_NAME = "training_lora_0.1_2"
     # Whether to save intermediate results (set to False to disable)
     SAVE_INTERMEDIATE = True
 

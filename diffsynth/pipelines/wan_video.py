@@ -550,6 +550,10 @@ class WanVideoUnit_MaskVideoEmbedder(PipelineUnit):
             tile_stride=tile_stride
         ).to(dtype=pipe.torch_dtype, device=pipe.device)
 
+        # TODO
+        # Weaken the influence of mask latents in noisy latents
+        mask_latents = mask_latents * 0.1
+
         return {"mask_latents": mask_latents}
 
 
@@ -1318,7 +1322,6 @@ def model_fn_wan_video(
     control_camera_latents_input = None,
     fuse_vae_embedding_in_latents: bool = False,
     mask_latents: torch.Tensor = None,
-    mask_only: bool = False,
     **kwargs,
 ):
     if sliding_window_size is not None and sliding_window_stride is not None:
@@ -1382,7 +1385,6 @@ def model_fn_wan_video(
             y=y,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            mask_only=mask_only,  # Generate both video and mask for inference
         )
         
     # wan2.2 s2v
@@ -1748,11 +1750,10 @@ def model_fn_wan_mask_dualflow(
     y: Optional[torch.Tensor] = None,
     use_gradient_checkpointing: bool = False,
     use_gradient_checkpointing_offload: bool = False,
-    mask_only: bool = True,
     **kwargs,
 ):
     video_pred, mask_pred = dit(
-        x=latents,  # Use mask latents as input
+        x=latents,
         mask_latents=mask_latents,
         timestep=timestep,
         context=context,
@@ -1760,7 +1761,7 @@ def model_fn_wan_mask_dualflow(
         y=y,
         use_gradient_checkpointing=use_gradient_checkpointing,
         use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-        mask_only=mask_only,
     )
+    
     return video_pred, mask_pred
 

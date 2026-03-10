@@ -34,6 +34,9 @@ Usage:
     # With custom frame interval
     python visualize_training_data.py --pkl_path intermediate_results/training_lora_2/saved_data --frame_interval 5
 
+    # Compare only mode (fast, no individual frames)
+    python visualize_training_data.py --pkl_path intermediate_results/training_lora_2/saved_data --compare_only
+
 Output:
 1. Individual frame visualization for each pkl file in subdirectories
 2. Comparison grid plot: comparison_grid.png
@@ -240,7 +243,8 @@ def create_comparison_plot(data_by_timestep, output_dir, filename="comparison_gr
 
 
 def visualize_training_data(pkl_path, output_dir="visualization_output",
-                           frame_interval=10, device="cuda", pipe=None):
+                           frame_interval=10, device="cuda", pipe=None,
+                           decode_for_comparison=False):
     """
     Visualize training data from a pkl file.
 
@@ -250,8 +254,9 @@ def visualize_training_data(pkl_path, output_dir="visualization_output",
         frame_interval: Save every Nth frame
         device: Device to use for VAE decoding
         pipe: Existing pipeline (optional, reused across multiple files)
+        decode_for_comparison: If True, also decode first frames for comparison
     Returns:
-        Tuple of (pipeline object, data dict)
+        Tuple of (pipeline object, data dict, comparison_images dict or None)
     """
     print(f"Loading training data from: {pkl_path}")
 
@@ -281,6 +286,24 @@ def visualize_training_data(pkl_path, output_dir="visualization_output",
         print("Using existing VAE decoder...")
         print()
 
+    # Initialize comparison images if needed
+    comparison_images = None
+    if decode_for_comparison:
+        data_types_for_comparison = [
+            "mask_latents_original",
+            "mask_latents_noisy",
+            "mask_latent_pred",
+            "training_target_mask",
+            "mask_pred"
+        ]
+        comparison_images = {}
+        print("Decoding first frames for comparison...")
+        for data_type in data_types_for_comparison:
+            latents = data[data_type]
+            print(f"  Decoding {data_type}...")
+            comparison_images[data_type] = decode_first_frame(latents, pipe.vae, device)
+        print()
+
     # Create output subdirectory for this pkl file
     pkl_filename = os.path.splitext(os.path.basename(pkl_path))[0]
     pkl_output_dir = os.path.join(output_dir, pkl_filename)
@@ -304,7 +327,7 @@ def visualize_training_data(pkl_path, output_dir="visualization_output",
     print("=" * 60)
     print()
 
-    return pipe, data
+    return pipe, data, comparison_images
 
 
 def get_output_dir_from_input(input_path, default_output_dir="visualization_output"):
@@ -391,7 +414,111 @@ def find_pkl_files(input_path):
         return []
 
 
-def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", max_rows=8, pipe=None):
+def select_pkl_files_for_comparison(pkl_files, max_rows=8, strategy="spread"):
+    """
+    Select pkl files for comparison based on timestep values.
+
+    Strategies:
+    - "spread": Select files to maximize timestep coverage (default)
+    - "uniform": Select uniformly spaced timesteps
+    - "last": Select the last N files
+
+    Args:
+        pkl_files: List of all pkl file paths
+        max_rows: Maximum number of files to select
+        strategy: Selection strategy ('spread', 'uniform', 'last')
+    Returns:
+        List of selected pkl file paths with timesteps
+    """
+    if len(pkl_files) <= max_rows:
+        return pkl_files
+
+    # Load timesteps from all pkl files
+    print(f"Analyzing {len(pkl_files)} pkl files for timestep selection...")
+    file_info = []
+    for pkl_file in pkl_files:
+        try:
+            with open(pkl_file, "rb") as f:
+                data = pickle.load(f)
+            file_info.append({
+                'path': pkl_file,
+                'timestep': data['timestep'].item(),
+                'step': data['step']
+            })
+        except Exception as e:
+            print(f"Warning: Failed to load {pkl_file}: {e}")
+            continue
+
+    # Sort by timestep
+    file_info.sort(key=lambda x: x['timestep'])
+    timesteps = [info['timestep'] for info in file_info]
+
+    print(f"  Timestep range: [{min(timesteps):.2f}, {max(timesteps):.2f}]")
+
+    selected_indices = []
+
+    if strategy == "spread":
+        # Select files to maximize timestep coverage
+        # Always include first and last
+        selected_indices = [0, len(file_info) - 1]
+
+        # For remaining slots, select files that fill gaps
+        remaining = max_rows - 2
+        for _ in range(remaining):
+            # Find the largest gap between consecutive selected timesteps
+            max_gap = 0
+            gap_idx = 0
+            for i in range(len(selected_indices)):
+                start_idx = selected_indices[i]
+                end_idx = selected_indices[(i + 1) % len(selected_indices)]
+
+                if end_idx > start_idx:
+                    gap_size = file_info[end_idx]['timestep'] - file_info[start_idx]['timestep']
+                else:
+                    continue  # Skip wrap-around
+
+                if gap_size > max_gap:
+                    max_gap = gap_size
+                    # Select a file in the middle of this gap
+                    mid_idx = (start_idx + end_idx) // 2
+                    gap_idx = mid_idx
+
+            if gap_idx not in selected_indices:
+                selected_indices.append(gap_idx)
+            else:
+                # Fallback: select first unselected file
+                for i in range(len(file_info)):
+                    if i not in selected_indices:
+                        selected_indices.append(i)
+                        break
+
+        selected_indices.sort()
+
+    elif strategy == "uniform":
+        # Select uniformly spaced timesteps
+        step = (len(file_info) - 1) / (max_rows - 1)
+        for i in range(max_rows):
+            idx = int(round(i * step))
+            if idx not in selected_indices:
+                selected_indices.append(idx)
+        selected_indices = sorted(set(selected_indices))
+
+    elif strategy == "last":
+        # Select the last N files
+        selected_indices = list(range(len(file_info) - max_rows, len(file_info)))
+
+    # Get selected files
+    selected_files = [file_info[i]['path'] for i in sorted(selected_indices)]
+    selected_timesteps = [file_info[i]['timestep'] for i in sorted(selected_indices)]
+
+    print(f"  Selected {len(selected_files)} files with timesteps: {[f'{t:.2f}' for t in selected_timesteps]}")
+    print()
+
+    return selected_files
+
+
+def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", max_rows=8,
+                                       pipe=None, strategy="spread", cached_data=None):
     """
     Create comparison plot from multiple pkl files.
 
@@ -403,13 +530,14 @@ def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", max_r
         device: Device to use for VAE decoding
         max_rows: Maximum number of rows in the comparison grid
         pipe: Existing pipeline (optional, reused)
+        strategy: Timestep selection strategy ('spread', 'uniform', 'last')
+        cached_data: Dictionary of cached comparison images {pkl_path: images_dict}
     """
-    # Limit number of rows
-    if len(pkl_files) > max_rows:
-        print(f"Warning: Found {len(pkl_files)} pkl files, but limiting to {max_rows} rows")
-        pkl_files = pkl_files[-max_rows:]
-        print(f"Using last {len(pkl_files)} files for comparison")
-    print()
+    if cached_data is None:
+        cached_data = {}
+
+    # Select files based on strategy
+    selected_files = select_pkl_files_for_comparison(pkl_files, max_rows, strategy)
 
     data_by_timestep = []
     data_types = [
@@ -421,26 +549,38 @@ def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", max_r
     ]
 
     # Process each pkl file
-    for i, pkl_file in enumerate(pkl_files, 1):
-        print(f"Processing file {i}/{len(pkl_files)} for comparison: {os.path.basename(pkl_file)}")
+    for i, pkl_file in enumerate(selected_files, 1):
+        pkl_basename = os.path.basename(pkl_file)
+        print(f"Processing file {i}/{len(selected_files)} for comparison: {pkl_basename}")
         print("-" * 60)
 
-        with open(pkl_file, "rb") as f:
-            data = pickle.load(f)
+        # Check if we have cached data
+        if pkl_file in cached_data:
+            print(f"  Using cached images for {pkl_basename}")
+            data = cached_data[pkl_file]['data']
+            images = cached_data[pkl_file]['images']
+            step = data['step']
+            timestep = data['timestep']
+            print(f"  Training step: {step}")
+            print(f"  Timestep: {timestep.item():.2f}")
+        else:
+            # Load and decode
+            with open(pkl_file, "rb") as f:
+                data = pickle.load(f)
 
-        step = data['step']
-        timestep = data['timestep']
+            step = data['step']
+            timestep = data['timestep']
 
-        print(f"  Training step: {step}")
-        print(f"  Timestep: {timestep.item():.2f}")
-        print()
+            print(f"  Training step: {step}")
+            print(f"  Timestep: {timestep.item():.2f}")
+            print()
 
-        # Decode first frame for each data type
-        images = {}
-        for data_type in data_types:
-            latents = data[data_type]
-            print(f"  Decoding {data_type}...")
-            images[data_type] = decode_first_frame(latents, pipe.vae, device)
+            # Decode first frame for each data type
+            images = {}
+            for data_type in data_types:
+                latents = data[data_type]
+                print(f"  Decoding {data_type}...")
+                images[data_type] = decode_first_frame(latents, pipe.vae, device)
 
         data_by_timestep.append({
             'step': step,
@@ -496,6 +636,18 @@ def main():
         default=8,
         help="Maximum number of rows in comparison grid (default: 8)"
     )
+    parser.add_argument(
+        "--compare_only",
+        action="store_true",
+        help="Fast mode: only generate comparison grid, skip individual frame saving"
+    )
+    parser.add_argument(
+        "--timestep_selection",
+        type=str,
+        default="spread",
+        choices=["spread", "uniform", "last"],
+        help="Strategy for selecting timesteps for comparison: 'spread' (maximize coverage, default), 'uniform' (evenly spaced), 'last' (last N files)"
+    )
 
     args = parser.parse_args()
 
@@ -520,39 +672,91 @@ def main():
     print("=" * 60)
     print()
 
-    # Phase 1: Decode and save frames for all pkl files
-    print("Phase 1: Saving individual frame visualizations")
-    print("-" * 60)
-    print()
     pipe = None
-    for i, pkl_file in enumerate(pkl_files, 1):
-        print(f"Processing file {i}/{len(pkl_files)}: {os.path.basename(pkl_file)}")
-        print("-" * 60)
-        pipe, _ = visualize_training_data(
-            pkl_path=pkl_file,
-            output_dir=args.output_dir,
-            frame_interval=args.frame_interval,
-            device=args.device,
-            pipe=pipe
-        )
+    cached_data = {}  # Store decoded images for comparison
 
-    # Phase 2: Create comparison plot
-    print()
-    print("=" * 60)
-    print("Phase 2: Creating comparison grid plot")
-    print("-" * 60)
-    print("Creating comparison plot grid:")
-    print("  - Rows: different timesteps (max {} rows)".format(args.max_rows))
-    print("  - Columns: [mask_latents_original, mask_latents_noisy, mask_latent_pred, training_target_mask, mask_pred]")
-    print("  - Each cell: first frame visualization")
-    print()
-    create_comparison_from_pkl_files(
-        pkl_files=pkl_files,
-        output_dir=args.output_dir,
-        device=args.device,
-        max_rows=args.max_rows,
-        pipe=pipe
-    )
+    if args.compare_only:
+        # Fast mode: only generate comparison plot
+        print("Compare-only mode: skipping individual frame saving")
+        print("-" * 60)
+        print("Loading VAE decoder...")
+        # Use default Wan2.1-T2V-1.3B model configs
+        model_configs = [
+            ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="Wan2.1_VAE.pth"),
+        ]
+        # Create pipeline with VAE only
+        pipe = WanVideoPipeline.from_pretrained(
+            torch_dtype=torch.bfloat16,
+            device=args.device,
+            model_configs=model_configs,
+        )
+        print(f"VAE loaded successfully on {args.device}")
+        print()
+        print("Generating comparison plot with timestep selection strategy: {}".format(args.timestep_selection))
+        print("  - Rows: different timesteps (max {} rows)".format(args.max_rows))
+        print("  - Columns: [mask_latents_original, mask_latents_noisy, mask_latent_pred, training_target_mask, mask_pred]")
+        print("  - Each cell: first frame visualization")
+        print()
+        create_comparison_from_pkl_files(
+            pkl_files=pkl_files,
+            output_dir=args.output_dir,
+            device=args.device,
+            max_rows=args.max_rows,
+            pipe=pipe,
+            strategy=args.timestep_selection,
+            cached_data=cached_data
+        )
+    else:
+        # Phase 1: Decode and save frames for all pkl files
+        print("Phase 1: Saving individual frame visualizations")
+        print("-" * 60)
+        print()
+        for i, pkl_file in enumerate(pkl_files, 1):
+            print(f"Processing file {i}/{len(pkl_files)}: {os.path.basename(pkl_file)}")
+            print("-" * 60)
+
+            # Check if this file will be used for comparison
+            selected_files = select_pkl_files_for_comparison(pkl_files, args.max_rows, args.timestep_selection)
+            decode_for_comparison = pkl_file in selected_files
+
+            pipe, data, comparison_images = visualize_training_data(
+                pkl_path=pkl_file,
+                output_dir=args.output_dir,
+                frame_interval=args.frame_interval,
+                device=args.device,
+                pipe=pipe,
+                decode_for_comparison=decode_for_comparison
+            )
+
+            # Cache comparison images if decoded
+            if decode_for_comparison and comparison_images is not None:
+                cached_data[pkl_file] = {
+                    'data': data,
+                    'images': comparison_images
+                }
+                print(f"Cached comparison images for {os.path.basename(pkl_file)}")
+                print()
+
+        # Phase 2: Create comparison plot
+        print()
+        print("=" * 60)
+        print("Phase 2: Creating comparison grid plot")
+        print("-" * 60)
+        print("Creating comparison plot grid:")
+        print("  - Rows: different timesteps (max {} rows)".format(args.max_rows))
+        print("  - Columns: [mask_latents_original, mask_latents_noisy, mask_latent_pred, training_target_mask, mask_pred]")
+        print("  - Each cell: first frame visualization")
+        print("  - Using cached images where available")
+        print()
+        create_comparison_from_pkl_files(
+            pkl_files=pkl_files,
+            output_dir=args.output_dir,
+            device=args.device,
+            max_rows=args.max_rows,
+            pipe=pipe,
+            strategy=args.timestep_selection,
+            cached_data=cached_data
+        )
 
     print()
     print("=" * 60)

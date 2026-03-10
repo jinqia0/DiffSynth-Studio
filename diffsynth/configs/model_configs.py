@@ -591,4 +591,48 @@ z_image_series = [
     },
 ]
 
-MODEL_CONFIGS = qwen_image_series + wan_series + flux_series + flux2_series + z_image_series
+wan_mask_series = [
+    {
+        # Example: ModelConfig(model_id="WanMask/WanMaskModulation-1.3B", origin_file_pattern="diffusion_pytorch_model.safetensors")
+        "model_hash": "9f31a5621fb27475231a46ee24520892",
+        "model_name": "wan_video_dit",
+        "model_class": "diffsynth.models.wan_video_dit_mask_modulation.WanMaskModulationModel",
+        "extra_kwargs": {
+            'has_image_input': False,
+            'patch_size': [1, 2, 2],
+            'in_dim': 16,
+            'dim': 1536,
+            'ffn_dim': 8960,
+            'freq_dim': 256,
+            'text_dim': 4096,
+            'out_dim': 16,
+            'num_heads': 12,
+            'num_layers': 30,
+            'eps': 1e-06
+        }
+    },
+    {
+        # WanMaskModelDualFlow - Dual-stream mask architecture with separate video and mask branches
+        "model_hash": "6047d0a22a61bdbe845fe2ab57979154",
+        "model_name": "wan_video_dit",
+        "model_class": "diffsynth.models.wan_video_dit_mask_dualflow.WanMaskModelDualFlow",
+        "extra_kwargs": {
+            'has_image_input': False,
+            'patch_size': [1, 2, 2],
+            'in_dim': 16,
+            'dim': 1536,
+            'ffn_dim': 8960,
+            'freq_dim': 256,
+            'text_dim': 4096,
+            'out_dim': 16,
+            'num_heads': 12,
+            'num_layers': 30,
+            'eps': 1e-06,
+            'first_branch_blocks': 10,
+            'shared_blocks': 10,
+            'second_branch_blocks': 10,
+        }
+    },
+]
+
+MODEL_CONFIGS = qwen_image_series + wan_series + wan_mask_series + flux_series + flux2_series + z_image_series

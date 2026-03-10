@@ -10,6 +10,13 @@ by decoding them using VAE. It performs two tasks:
 By default, only the comparison steps (0, 10, 20, 30, 40, 49) are visualized.
 Use --visualize_all to visualize all denoising steps.
 
+OPTIMIZATIONS:
+- Image caching: First frame images are cached during Phase 1 and reused in Phase 2,
+  eliminating redundant VAE decoding for the comparison grid.
+- Quick compare mode: Use --quick_compare to skip full frame saving and only generate
+  the comparison grid. First frames are still saved to first_frames/ directory for preview.
+  This is much faster when you only need to compare steps.
+
 Unified directory structure:
     intermediate_results/
         {experiment_name}/
@@ -43,8 +50,13 @@ Usage:
     # With custom frame interval
     python visualize_inference_data.py --pkl_path intermediate_results/inference_loss_0.1/saved_data --frame_interval 5
 
+    # Quick compare mode: ONLY generate comparison grid, skip saving individual frames (FASTEST)
+    # First frames are saved to first_frames/ directory for preview
+    python visualize_inference_data.py --pkl_path intermediate_results/inference_loss_0.1/saved_data --quick_compare
+
 Output:
-1. Individual frame visualization for each processed pkl file in subdirectories
+1. Individual frame visualization for each processed pkl file in subdirectories (unless --quick_compare)
+   - In quick_compare mode, only first frames are saved to first_frames/ directory
 2. Comparison grid plot: comparison_grid.png
    - Rows: steps 0, 10, 20, 30, 40, 49 (if available)
    - Columns: [mask_pred, mask_latents, mask_latent_final]
@@ -263,7 +275,7 @@ def create_comparison_plot(data_by_step, output_dir, filename="comparison_grid.p
 
 
 def visualize_inference_data(pkl_path, output_dir="visualization_inference",
-                            frame_interval=10, device="cuda", pipe=None):
+                            frame_interval=10, device="cuda", pipe=None, skip_frame_save=False):
     """
     Visualize inference data from a pkl file.
 
@@ -273,8 +285,10 @@ def visualize_inference_data(pkl_path, output_dir="visualization_inference",
         frame_interval: Save every Nth frame
         device: Device to use for VAE decoding
         pipe: Existing pipeline (optional, reused across multiple files)
+        skip_frame_save: If True, skip saving individual frames (quick compare mode)
     Returns:
-        Tuple of (pipeline object, data dict)
+        Tuple of (pipeline object, data dict, first_frame_images dict)
+        first_frame_images: dict of PIL Images for each data type (for comparison)
     """
     print(f"Loading inference data from: {pkl_path}")
 
@@ -315,16 +329,44 @@ def visualize_inference_data(pkl_path, output_dir="visualization_inference",
         ("mask_latent_final", data["mask_latent_final"]),
     ]
 
+    # Cache first frame images for comparison (decoded once, reused later)
+    first_frame_images = {}
+
+    # For quick compare mode, create a first_frames directory to save preview images
+    first_frames_dir = os.path.join(output_dir, "first_frames")
+    if skip_frame_save:
+        os.makedirs(first_frames_dir, exist_ok=True)
+
     for data_name, latents in data_types:
-        decode_and_save(latents, pipe.vae, pkl_output_dir, data_name, frame_interval, device)
+        if skip_frame_save:
+            # Quick compare mode: only decode first frame, save to first_frames directory
+            print(f"Decoding first frame for {data_name}...")
+            first_frame_images[data_name] = decode_first_frame(latents, pipe.vae, device)
+            # Save the first frame to first_frames directory
+            first_frame_path = os.path.join(first_frames_dir, f"{pkl_filename}_{data_name}.png")
+            first_frame_images[data_name].save(first_frame_path)
+            print(f"  First frame saved to: {first_frame_path}")
+            print(f"  First frame cached for comparison")
+        else:
+            # Normal mode: decode and save all frames at intervals
+            decode_and_save(latents, pipe.vae, pkl_output_dir, data_name, frame_interval, device)
+            # Also cache the first frame for comparison
+            print(f"Decoding first frame for comparison...")
+            first_frame_images[data_name] = decode_first_frame(latents, pipe.vae, device)
+            print(f"  First frame cached for comparison")
         print()
 
-    print(f"Visualization complete for {pkl_filename}!")
-    print(f"Output saved to: {pkl_output_dir}")
-    print("=" * 60)
-    print()
+    if not skip_frame_save:
+        print(f"Visualization complete for {pkl_filename}!")
+        print(f"Output saved to: {pkl_output_dir}")
+        print("=" * 60)
+        print()
+    else:
+        print(f"First frames cached and saved to: {first_frames_dir}")
+        print("=" * 60)
+        print()
 
-    return pipe, data
+    return pipe, data, first_frame_images
 
 
 def get_output_dir_from_input(input_path, default_output_dir="visualization_inference"):
@@ -411,7 +453,7 @@ def find_pkl_files(input_path):
         return []
 
 
-def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", target_steps=None, pipe=None):
+def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", target_steps=None, pipe=None, cached_images=None):
     """
     Create comparison plot from multiple pkl files.
 
@@ -423,6 +465,9 @@ def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", targe
         device: Device to use for VAE decoding
         target_steps: List of step numbers to include in comparison (default: [0, 10, 20, 30, 40, 49])
         pipe: Existing pipeline (optional, reused)
+        cached_images: Dict mapping step number to dict of pre-decoded first frame images.
+                      If provided, these cached images are used instead of re-decoding.
+                      Format: {step_num: {'mask_pred': PIL_Image, 'mask_latents': PIL_Image, ...}}
     """
     if target_steps is None:
         target_steps = [0, 10, 20, 30, 40, 49]
@@ -456,36 +501,60 @@ def create_comparison_from_pkl_files(pkl_files, output_dir, device="cuda", targe
     print()
 
     data_by_step = []
+    steps_needing_decode = []
 
-    # Process each target step
-    for step in available_steps:
-        pkl_file = step_to_pkl[step]
-        print(f"Processing step {step}: {os.path.basename(pkl_file)}")
-        print("-" * 60)
+    # Determine which steps need decoding (not in cache)
+    if cached_images:
+        for step in available_steps:
+            if step in cached_images:
+                print(f"Using cached images for step {step}")
+                pkl_file = step_to_pkl[step]
+                with open(pkl_file, "rb") as f:
+                    data = pickle.load(f)
+                data_by_step.append({
+                    'step': step,
+                    'timestep': data['timestep'],
+                    'images': cached_images[step]
+                })
+            else:
+                steps_needing_decode.append(step)
+        print()
+    else:
+        steps_needing_decode = available_steps
 
-        with open(pkl_file, "rb") as f:
-            data = pickle.load(f)
-
-        step_num = data['step']
-        timestep = data['timestep']
-
-        print(f"  Inference step: {step_num}")
-        print(f"  Timestep: {timestep.item() if hasattr(timestep, 'item') else timestep}")
+    # Process steps that need decoding
+    if steps_needing_decode:
+        print(f"Decoding {len(steps_needing_decode)} step(s) not in cache...")
         print()
 
-        # Decode first frame for each data type
-        images = {}
-        for data_type in data_types:
-            latents = data[data_type]
-            print(f"  Decoding {data_type}...")
-            images[data_type] = decode_first_frame(latents, pipe.vae, device)
+        for step in steps_needing_decode:
+            pkl_file = step_to_pkl[step]
+            print(f"Processing step {step}: {os.path.basename(pkl_file)}")
+            print("-" * 60)
 
-        data_by_step.append({
-            'step': step_num,
-            'timestep': timestep,
-            'images': images
-        })
-        print()
+            with open(pkl_file, "rb") as f:
+                data = pickle.load(f)
+
+            step_num = data['step']
+            timestep = data['timestep']
+
+            print(f"  Inference step: {step_num}")
+            print(f"  Timestep: {timestep.item() if hasattr(timestep, 'item') else timestep}")
+            print()
+
+            # Decode first frame for each data type
+            images = {}
+            for data_type in data_types:
+                latents = data[data_type]
+                print(f"  Decoding {data_type}...")
+                images[data_type] = decode_first_frame(latents, pipe.vae, device)
+
+            data_by_step.append({
+                'step': step_num,
+                'timestep': timestep,
+                'images': images
+            })
+            print()
 
     # Sort by step number
     data_by_step.sort(key=lambda x: x['step'])
@@ -563,6 +632,11 @@ def main():
         action="store_true",
         help="Visualize all denoising steps (default: only visualize comparison steps 0, 10, 20, 30, 40, 49)"
     )
+    parser.add_argument(
+        "--quick_compare",
+        action="store_true",
+        help="Quick compare mode: only generate comparison grid and save first frames (much faster than full visualization)."
+    )
 
     args = parser.parse_args()
 
@@ -600,21 +674,38 @@ def main():
     print()
 
     # Phase 1: Decode and save frames for selected pkl files
+    # Cache first frame images for Phase 2 to avoid re-decoding
+    cached_first_frame_images = {}  # Maps step number to dict of first frame images
+
     if pkl_files:
-        print("Phase 1: Saving individual frame visualizations")
-        print("-" * 60)
-        print()
+        if args.quick_compare:
+            print("Quick Compare Mode: Generating comparison grid with first frame previews")
+            print("-" * 60)
+            print("Skipping full frame save - first frames will be saved to first_frames/")
+            print()
+        else:
+            print("Phase 1: Saving individual frame visualizations")
+            print("-" * 60)
+            print()
+
         pipe = None
         for i, pkl_file in enumerate(pkl_files, 1):
             print(f"Processing file {i}/{len(pkl_files)}: {os.path.basename(pkl_file)}")
             print("-" * 60)
-            pipe, _ = visualize_inference_data(
+            pipe, data, first_frame_images = visualize_inference_data(
                 pkl_path=pkl_file,
                 output_dir=args.output_dir,
                 frame_interval=args.frame_interval,
                 device=args.device,
-                pipe=pipe
+                pipe=pipe,
+                skip_frame_save=args.quick_compare
             )
+
+            # Cache the first frame images for comparison (using the step from data)
+            step_num = data['step']
+            cached_first_frame_images[step_num] = first_frame_images
+            print(f"Cached first frame images for step {step_num}")
+            print()
 
     # Phase 2: Create comparison plot (always uses all available pkl files)
     print()
@@ -625,13 +716,16 @@ def main():
     print("  - Rows: steps 0, 10, 20, 30, 40, 49 (if available)")
     print("  - Columns: [mask_pred, mask_latents, mask_latent_final]")
     print("  - Each cell: first frame visualization")
+    if cached_first_frame_images:
+        print(f"  Using cached images for {len(cached_first_frame_images)} step(s) - no re-decoding needed!")
     print()
     create_comparison_from_pkl_files(
         pkl_files=all_pkl_files,
         output_dir=args.output_dir,
         device=args.device,
         target_steps=target_steps,
-        pipe=pipe
+        pipe=pipe,
+        cached_images=cached_first_frame_images
     )
 
     print()

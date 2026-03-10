@@ -406,3 +406,394 @@ class WanModel(torch.nn.Module):
         x = self.head(x, t)
         x = self.unpatchify(x, (f, h, w))
         return x
+
+
+class SelfAttention_w_attnscore(nn.Module):
+    def __init__(self, dim: int, num_heads: int, eps: float = 1e-6):
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.patch_size = [1,2,2]
+
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.o = nn.Linear(dim, dim)
+        self.norm_q = RMSNorm(dim, eps=eps)
+        self.norm_k = RMSNorm(dim, eps=eps)
+        
+        self.attn = AttentionModule(self.num_heads)
+
+    # ========== 多主体互注意力计算 ==========
+
+    def split_subject_indices(
+        self,
+        F: int,
+        H: int,
+        W: int,
+        L: int = 1,
+        subject_masks: torch.Tensor | None = None,
+        max_subjects: int = 8,
+        device: str | torch.device = "cuda",
+    ) -> dict[str, list[torch.Tensor]]:
+        """
+        提取多个主体区域的 q/k 索引
+
+        参数:
+            F, H, W, L: 视频的时空维度（展平顺序为 (F, H, W, L) -> S）
+            subject_masks: (F, H, W, max_subjects) 的 0/1 或 bool mask
+                          第 4 维表示不同主体，最多支持 max_subjects 个主体
+                          不足的主体对应通道值为全 0
+            max_subjects: 最大支持的主体数，默认为 8
+            device: 张量设备
+
+        返回:
+            dict with keys:
+                'q_idx_list': 每个有效主体的 query 线性索引列表
+                'k_idx_list': 每个有效主体的 key 线性索引列表
+                'n_valid': 有效主体的数量
+        """
+        # 构造线性索引栅格
+        grid = torch.arange(F * H * W * L, device=device).reshape(F, H, W, L)
+
+        if subject_masks is None:
+            return {
+                'q_idx_list': [],
+                'k_idx_list': [],
+                'n_valid': 0,
+            }
+
+        # 验证 shape
+        assert subject_masks.dim() == 4, f"subject_mask 应为 4D，实际 {subject_masks.dim()}D"
+        assert subject_masks.shape == (F, H, W, max_subjects),             f"subject_mask 维度不匹配，期望 ({F},{H},{W},{max_subjects})，实际 {subject_masks.shape}"
+
+        # 转换为 bool 类型
+        subject_masks_bool = subject_masks.to(dtype=torch.bool, device=device)  # (F, H, W, max_subjects)
+
+        q_idx_list = []
+        k_idx_list = []
+
+        # 遍历每个主体的通道，只保留有效主体
+        for s in range(max_subjects):
+            bm = subject_masks_bool[..., s]  # (F, H, W)
+
+            # 检查该主体是否有有效区域（不全为 False）
+            if bm.any():
+                mask_flat = bm.reshape(-1)
+                indices = grid.reshape(-1)[mask_flat].long().contiguous()
+                q_idx_list.append(indices)
+                k_idx_list.append(indices)
+            # 跳过空主体，不添加到列表中
+
+        return {
+            'q_idx_list': q_idx_list,
+            'k_idx_list': k_idx_list,
+            'n_valid': len(q_idx_list),
+        }
+    
+    def region_guidance_subject_cross(
+        self,
+        q: torch.Tensor,       # (B, S, Hs, D)
+        k: torch.Tensor,       # (B, S, Hs, D)
+        q_idx: torch.Tensor,   # query 线性索引 (1D, on S)
+        k_idx: torch.Tensor,   # key 线性索引 (1D, on S)
+        tau: float = 1.0,
+    ) -> torch.Tensor:
+        """
+        计算指定 query 区域对指定 key 区域的平均注意力分数（使用质心法）
+
+        参数:
+            q, k: (B, S, Hs, D) 的 query 和 key 张量
+            q_idx: queries 的线性索引
+            k_idx: keys 的线性索引
+            tau: 温度参数
+
+        返回:
+            标量：q 区域对 k 区域的平均注意力权重
+        """
+        if (q_idx.numel() == 0) or (k_idx.numel() == 0):
+            return q.new_zeros(())
+
+        B, S, Hs, D = q.shape
+        dev = q.device
+        q_idx = q_idx.to(device=dev, dtype=torch.long)
+        k_idx = k_idx.to(device=dev, dtype=torch.long)
+
+        # 计算目标 key 质心
+        k_centroid = k[:, k_idx].mean(dim=1)  # (B, Hs, D)
+
+        # q -> (B, Hs, S, D)
+        qh = q.permute(0, 2, 1, 3)
+
+        scale = math.sqrt(D) * tau
+        logits = (qh * k_centroid[:, :, None, :]).sum(-1) / scale  # (B, Hs, S)
+
+        # 单类 softmax 得到注意力权重
+        attn_weights = logits.softmax(dim=-1)  # (B, Hs, S)
+
+        # 在指定 queries 上取均值
+        attn_score = attn_weights[:, :, q_idx].mean()
+        return attn_score
+
+    def compute_subject_cross_attention_scores(
+        self,
+        q: torch.Tensor,       # (B, S, Hs, D)
+        k: torch.Tensor,       # (B, S, Hs, D)
+        q_idx_list: list[torch.Tensor],  # list of query indices for each valid subject
+        k_idx_list: list[torch.Tensor],  # list of key indices for each valid subject
+        tau: float = 1.0,
+    ) -> dict[str, torch.Tensor]:
+        """
+        计算多主体间的互注意力分数矩阵
+
+        参数:
+            q, k: (B, S, Hs, D) 的 query 和 key 张量
+            q_idx_list: 每个有效主体的 query 索引列表 [q_idx_s1, q_idx_s2, ...]
+            k_idx_list: 每个有效主体的 key 索引列表 [k_idx_s1, k_idx_s2, ...]
+            tau: 温度参数
+
+        返回:
+            dict with keys:
+                'as_ij': 主体 i 的 queries 对主体 j 的 keys 的注意力 (i,j 从 1 开始)
+                'mutual_score': 互注意力得分 sum_i (as_ii - sum_{j!=i} as_ij)
+                              如果有效主体少于2个，返回0
+        """
+        n_subjects = len(q_idx_list)
+        assert n_subjects == len(k_idx_list), "query 和 key 列表长度必须相同"
+
+        # 至少需要2个有效主体才能计算互注意力
+        if n_subjects < 2:
+            # 返回0，因为无法计算互注意力
+            return {'mutual_score': q.new_zeros(())}
+
+        # 计算所有可能的 q-k 组合的注意力分数
+        attn_matrix = {}
+        for i in range(n_subjects):
+            for j in range(n_subjects):
+                score = self.region_guidance_subject_cross(
+                    q, k, q_idx_list[i], k_idx_list[j], tau=tau
+                )
+                attn_matrix[f'as_{i+1}{j+1}'] = score
+
+        # 计算互注意力得分：让每个主体更多地关注自己而非其他主体
+        # mutual_score = sum_i (as_ii - mean_{j!=i} as_ij)
+        mutual_score = 0
+        for i in range(n_subjects):
+            self_attn = attn_matrix[f'as_{i+1}{i+1}']
+            other_attns = [attn_matrix[f'as_{i+1}{j+1}'] for j in range(n_subjects) if j != i]
+            other_attn_mean = torch.stack(other_attns).mean()
+            mutual_score += self_attn - other_attn_mean
+        attn_matrix['mutual_score'] = mutual_score
+
+        return attn_matrix
+    
+    def forward(self, x, freqs, obj_mask=None):
+        q = self.norm_q(self.q(x))
+        k = self.norm_k(self.k(x))
+        v = self.v(x)
+        q = rope_apply(q, freqs, self.num_heads)
+        k = rope_apply(k, freqs, self.num_heads)
+        x = self.attn(q, k, v)
+
+        # ================== Return attn_L and attn_R, acc to input mask
+        # q,k 来自你 flash-attn 前的投影；(B,S,H*D) --> (B,S,H,D)
+        if obj_mask is not None:
+            bs,f, h_img_attn, w_img_attn, c = obj_mask.shape       # half video
+
+            # compute attention score
+            q = rearrange(q, "b s (h d) -> b s h d", h=self.num_heads)
+            k = rearrange(k, "b s (h d) -> b s h d", h=self.num_heads)
+
+            # get indexs
+            attn_scores = []
+            for b in range(bs):
+                bm = obj_mask[b]  # (F,H,W,8)
+
+                key_dict = self.split_subject_indices(
+                    F=f, H=h_img_attn, W=w_img_attn, L=1,
+                    subject_masks=bm, device=q.device
+                )
+
+                q_idx_list = key_dict['q_idx_list']
+                k_idx_list = key_dict['k_idx_list']
+
+                attn_martix = self.compute_subject_cross_attention_scores(
+                    q[b:b+1], k[b:b+1], q_idx_list, k_idx_list
+                )
+
+                attn_score = attn_martix['mutual_score']
+                attn_scores.append(attn_score)
+
+            return self.o(x), attn_scores
+        else:
+            return self.o(x)
+
+
+class DiTBlock_w_attnscore(nn.Module):
+    def __init__(self, has_image_input: bool, dim: int, num_heads: int, ffn_dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        self.ffn_dim = ffn_dim
+
+        self.self_attn = SelfAttention_w_attnscore(dim, num_heads, eps)
+        self.cross_attn = CrossAttention(
+            dim, num_heads, eps, has_image_input=has_image_input)
+        self.norm1 = nn.LayerNorm(dim, eps=eps, elementwise_affine=False)
+        self.norm2 = nn.LayerNorm(dim, eps=eps, elementwise_affine=False)
+        self.norm3 = nn.LayerNorm(dim, eps=eps)
+        self.ffn = nn.Sequential(nn.Linear(dim, ffn_dim), nn.GELU(
+            approximate='tanh'), nn.Linear(ffn_dim, dim))
+        self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
+        self.gate = GateModule()
+
+    def forward(self, x, context, t_mod, freqs, obj_mask=None):
+        # msa: multi-head self-attention  mlp: multi-layer perceptron
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(6, dim=1)
+        input_x = modulate(self.norm1(x), shift_msa, scale_msa)
+        if obj_mask is not None:
+            attn_o, attn_score = self.self_attn(input_x, freqs, obj_mask)
+            x = self.gate(x, gate_msa, attn_o)
+
+            x = x + self.cross_attn(self.norm3(x), context)
+            input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
+            x = self.gate(x, gate_mlp, self.ffn(input_x))
+            return x, attn_score
+        else:
+            x = self.gate(x, gate_msa, self.self_attn(input_x, freqs))
+
+            x = x + self.cross_attn(self.norm3(x), context)
+            input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
+            x = self.gate(x, gate_mlp, self.ffn(input_x))
+            return x
+
+
+class WanModel_w_attnscore(torch.nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        in_dim: int,
+        ffn_dim: int,
+        out_dim: int,
+        text_dim: int,
+        freq_dim: int,
+        eps: float,
+        patch_size: Tuple[int, int, int],
+        num_heads: int,
+        num_layers: int,
+        has_image_input: bool,
+        has_image_pos_emb: bool = False,
+    ):
+        super().__init__()
+        self.dim = dim
+        self.freq_dim = freq_dim
+        self.has_image_input = has_image_input
+        self.patch_size = patch_size
+
+        self.patch_embedding = nn.Conv3d(
+            in_dim, dim, kernel_size=patch_size, stride=patch_size)
+        self.text_embedding = nn.Sequential(
+            nn.Linear(text_dim, dim),
+            nn.GELU(approximate='tanh'),
+            nn.Linear(dim, dim)
+        )
+        self.time_embedding = nn.Sequential(
+            nn.Linear(freq_dim, dim),
+            nn.SiLU(),
+            nn.Linear(dim, dim)
+        )
+        self.time_projection = nn.Sequential(
+            nn.SiLU(), nn.Linear(dim, dim * 6))
+        self.blocks = nn.ModuleList([
+            DiTBlock_w_attnscore(has_image_input, dim, num_heads, ffn_dim, eps)
+            for _ in range(num_layers)
+        ])
+        self.head = Head(dim, out_dim, patch_size, eps)
+        head_dim = dim // num_heads
+        self.freqs = precompute_freqs_cis_3d(head_dim)
+
+        if has_image_input:
+            self.img_emb = MLP(1280, dim, has_pos_emb=has_image_pos_emb)  # clip_feature_dim = 1280
+        self.has_image_pos_emb = has_image_pos_emb
+
+    def patchify(self, x: torch.Tensor):
+        x = self.patch_embedding(x)
+        grid_size = x.shape[2:]
+        x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
+        return x, grid_size  # x, grid_size: (f, h, w)
+
+    def unpatchify(self, x: torch.Tensor, grid_size: torch.Tensor):
+        return rearrange(
+            x, 'b (f h w) (x y z c) -> b c (f x) (h y) (w z)',
+            f=grid_size[0], h=grid_size[1], w=grid_size[2], 
+            x=self.patch_size[0], y=self.patch_size[1], z=self.patch_size[2]
+        )
+
+    def forward(self,
+                x: torch.Tensor,
+                timestep: torch.Tensor,
+                context: torch.Tensor,
+                clip_feature: Optional[torch.Tensor] = None,
+                obj_mask: Optional[torch.Tensor] = None,
+                y: Optional[torch.Tensor] = None,
+                use_gradient_checkpointing: bool = False,
+                use_gradient_checkpointing_offload: bool = False,
+                **kwargs,
+                ):
+        
+        t = self.time_embedding(
+            sinusoidal_embedding_1d(self.freq_dim, timestep))
+        t_mod = self.time_projection(t).unflatten(1, (6, self.dim))
+        context = self.text_embedding(context)
+        
+        if self.has_image_input:
+            x = torch.cat([x, y], dim=1)  # (b, c_x + c_y, f, h, w)
+            clip_embdding = self.img_emb(clip_feature)
+            context = torch.cat([clip_embdding, context], dim=1)
+        
+        x, (f, h, w) = self.patchify(x)
+        
+        freqs = torch.cat([
+            self.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            self.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            self.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
+        ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
+        
+        def create_custom_forward(module):
+            def custom_forward(*inputs):
+                return module(*inputs)
+            return custom_forward
+
+        all_attnscore = []
+        for block in self.blocks:
+            if self.training and use_gradient_checkpointing:
+                if use_gradient_checkpointing_offload:
+                    with torch.autograd.graph.save_on_cpu():
+                        x, attn_score = torch.utils.checkpoint.checkpoint(
+                            create_custom_forward(block),
+                            x, context, t_mod, freqs,
+                            use_reentrant=False, obj_mask=obj_mask,
+                        )
+                else:
+                    x, attn_score = torch.utils.checkpoint.checkpoint(
+                        create_custom_forward(block),
+                        x, context, t_mod, freqs,
+                        use_reentrant=False, obj_mask=obj_mask,
+                    )
+            else:
+                x, attn_score = block(x, context, t_mod, freqs, obj_mask=obj_mask)
+
+            all_attnscore.extend(attn_score)
+
+        x = self.head(x, t)
+        x = self.unpatchify(x, (f, h, w))
+        if obj_mask is not None:
+            return x, all_attnscore
+        else:
+            return x
+
+    @staticmethod
+    def state_dict_converter():
+        return WanModelStateDictConverter()

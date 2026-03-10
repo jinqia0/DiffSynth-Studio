@@ -23,6 +23,7 @@ class WanTrainingModule(DiffusionTrainingModule):
         task="sft",
         max_timestep_boundary=1.0,
         min_timestep_boundary=0.0,
+        special_mode=None,
     ):
         super().__init__()
         # Warning
@@ -57,11 +58,16 @@ class WanTrainingModule(DiffusionTrainingModule):
             "sft": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi),
             "sft:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi),
             "sft:dual": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLossDualFlow(pipe, **inputs_shared, **inputs_posi),
+            "debug:dual": lambda pipe, inputs_shared, inputs_posi, inputs_nega: self.flow_match_sft_loss_dual_flow_with_save(pipe, **inputs_shared, **inputs_posi),
             "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
             "direct_distill:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(pipe, **inputs_shared, **inputs_posi),
         }
         self.max_timestep_boundary = max_timestep_boundary
         self.min_timestep_boundary = min_timestep_boundary
+        self.special_mode = special_mode
+
+        # Initialize FlowMatchSFTLossDualFlowWithSave for debug:dual task
+        self.flow_match_sft_loss_dual_flow_with_save = FlowMatchSFTLossDualFlowWithSave()
         
     def parse_extra_inputs(self, data, extra_inputs, inputs_shared):
         for extra_input in extra_inputs:
@@ -106,6 +112,11 @@ class WanTrainingModule(DiffusionTrainingModule):
         if inputs is None: inputs = self.get_pipeline_inputs(data)
         inputs = self.transfer_data_to_device(inputs, self.pipe.device, self.pipe.torch_dtype)
         for unit in self.pipe.units:
+            # Skip specific units based on special_mode
+            if self.special_mode == "dualflow" and unit.__class__.__name__ == "WanVideoUnit_InputVideoEmbedder":
+                continue
+            if self.special_mode == "modulation" and unit.__class__.__name__ == "WanVideoUnit_MaskVideoEmbedder":
+                continue
             inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
         loss = self.task_to_loss[self.task](self.pipe, *inputs)
         return loss
@@ -120,6 +131,7 @@ def wan_parser():
     parser.add_argument("--max_timestep_boundary", type=float, default=1.0, help="Max timestep boundary (for mixed models, e.g., Wan-AI/Wan2.2-I2V-A14B).")
     parser.add_argument("--min_timestep_boundary", type=float, default=0.0, help="Min timestep boundary (for mixed models, e.g., Wan-AI/Wan2.2-I2V-A14B).")
     parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Whether to initialize models on CPU.")
+    parser.add_argument("--special_mode", type=str, default=None, choices=["dualflow", "modulation"], help="Special mode for training: 'dualflow' skips InputVideoEmbedder, 'modulation' skips MaskVideoEmbedder.")
     return parser
 
 
@@ -176,6 +188,7 @@ if __name__ == "__main__":
         device="cpu" if args.initialize_model_on_cpu else accelerator.device,
         max_timestep_boundary=args.max_timestep_boundary,
         min_timestep_boundary=args.min_timestep_boundary,
+        special_mode=args.special_mode,
     )
     model_logger = ModelLogger(
         args.output_path,
@@ -187,6 +200,7 @@ if __name__ == "__main__":
         "sft": launch_training_task,
         "sft:train": launch_training_task,
         "sft:dual": launch_training_task,
+        "debug:dual": launch_training_task,
         "direct_distill": launch_training_task,
         "direct_distill:train": launch_training_task,
     }

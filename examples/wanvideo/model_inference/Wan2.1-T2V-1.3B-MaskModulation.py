@@ -22,6 +22,10 @@ WAN_MASK_MODULATION_CONFIG = {
     'eps': 1e-06
 }
 
+# Global checkpoint path for fine-tuned alpha parameters
+# Set to None to use base model only, or provide path to trained checkpoint
+CHECKPOINT_PATH = "models/train/Wan2.1-T2V-1.3B-MaskModulation_lora/step-1500.safetensors"
+
 
 def load_mask_modulation_pipeline(
     torch_dtype=torch.bfloat16,
@@ -70,7 +74,7 @@ def load_mask_modulation_pipeline(
 
 def load_mask(mask_path, height, width, num_frames):
     """
-    Load mask from file (.npy, .png, .jpg).
+    Load mask from file (.npy, .npz, .png, .jpg).
 
     Args:
         mask_path: Path to mask file
@@ -83,6 +87,21 @@ def load_mask(mask_path, height, width, num_frames):
     """
     if mask_path.endswith('.npy'):
         mask = np.load(mask_path)
+    elif mask_path.endswith('.npz'):
+        # Load npz with frame_xxxxx keys
+        data = np.load(mask_path)
+        frame_keys = sorted([k for k in data.keys() if k.startswith('frame_')])
+        if len(frame_keys) == 0:
+            raise ValueError(f"No frame_xxxxx keys found in {mask_path}")
+
+        # Stack frames along time dimension
+        frames = []
+        for key in frame_keys:
+            frame = data[key]
+            if frame.max() > 1.0:
+                frame = frame / 255.0
+            frames.append(frame)
+        mask = np.stack(frames, axis=0)
     else:
         img = Image.open(mask_path).convert('L')
         img = img.resize((width, height), Image.Resampling.LANCZOS)
@@ -96,7 +115,11 @@ def load_mask(mask_path, height, width, num_frames):
             mask = np.mean(mask, axis=2)
             mask = np.stack([mask] * num_frames, axis=0)
         elif mask.shape[0] != num_frames:
-            mask = np.repeat(mask, num_frames // mask.shape[0] + 1, axis=0)[:num_frames]
+            # Repeat or truncate to match num_frames
+            if mask.shape[0] < num_frames:
+                mask = np.repeat(mask, (num_frames // mask.shape[0]) + 1, axis=0)[:num_frames]
+            else:
+                mask = mask[:num_frames]
 
     # Normalize to [0, 1]
     if mask.max() > 1.0:
@@ -121,23 +144,24 @@ def load_mask(mask_path, height, width, num_frames):
 pipe = load_mask_modulation_pipeline(
     torch_dtype=torch.bfloat16,
     device="cuda",
-    checkpoint_path=None,  # Set path to your trained checkpoint, e.g., "./checkpoints/checkpoint_900.safetensors"
+    checkpoint_path=CHECKPOINT_PATH,
 )
 
 # ============================================================================
-# Load mask
+# Load mask from data/dataset_mask/metadata.csv
 # ============================================================================
 
-# Example: Load mask from file
-mask = load_mask("./mask.npy", height=480, width=832, num_frames=65)
+# Selected entry from data/dataset_mask/metadata.csv:
+# - Video: QnU8nTdKTck-00:06:33.320-00:06:35.400.mp4
+# - Prompt: Woman with tiara sharing food
+# - Mask: /mnt/dolphinfs/hdd_pool/docker/user/hadoop-mtaigc-live/jinqiao02/mhi/sam3/full_mask_merged/QnU8nTdKTck-00:06:33.320-00:06:35.400/masks.npz (52 frames, 720x1280)
 
-# ============================================================================
-# Inference settings
-# ============================================================================
-
-PROMPT = "In a medium shot taken from a low angle and front view, a man in a green blazer over a black shirt and glasses, with short hair, stands on the left side of the table. The woman, wearing a black blouse and having long hair, stands on the right side of the table. The table, covered with a white tablecloth, has various items including bottles, a plate with food, and a bowl. The man and woman turn to face each other and begin clapping. They then turn back to face the camera and continue clapping. The woman starts speaking while the man listens attentively. The woman gestures with her hands as she talks, and the man remains attentive. The setting is an indoor studio with large windows revealing a view of greenery outside, and the lighting is bright and natural, coming from the large windows. Use a static shot."
+PROMPT = "In a close-up shot taken at eye level from an over-the-shoulder angle, a woman with long, dark hair adorned with a silver tiara-like accessory and wearing a black garment with a high collar and a red and black patterned scarf around her neck is seen interacting with another person. The woman holds a piece of food in her hand and gradually moves it closer to the other person, maintaining eye contact and a gentle, contented smile with slightly parted lips and a soft gaze. The other person, whose face is not visible, appears to be holding something in their hand, possibly food as well, and is positioned on the left side of the frame, facing the woman. The background is blurred, with hints of greenery suggesting an outdoor setting, and the lighting is soft and natural, highlighting the features of the woman in the tiara. Use a static shot."
 
 NEGATIVE_PROMPT = "overly saturated, overexposed, static, blurry details, subtitles, style, work, painting, frame, still, overall gray, worst quality, low quality, JPEG compression artifacts, ugly, deformed, extra fingers, poorly drawn hands, poorly drawn face, distorted, disfigured, misshapen limbs, fused fingers, static shot, cluttered background, three legs, many people in background, walking backwards"
+
+# Load mask from npz file (52 frames, will be resized/truncated to 65)
+mask = load_mask("/mnt/dolphinfs/hdd_pool/docker/user/hadoop-mtaigc-live/jinqiao02/mhi/sam3/full_mask_merged/QnU8nTdKTck-00:06:33.320-00:06:35.400/masks.npz", height=480, width=832, num_frames=65)
 
 
 # Text-to-video with mask modulation
@@ -154,4 +178,4 @@ video = pipe(
     tiled=True,
 )
 
-save_video(video, "video_Wan2.1-T2V-1.3B-MaskModulation.mp4", fps=15, quality=5)
+save_video(video, "video_QnU8nTdKTck_tiara_food.mp4", fps=15, quality=5)

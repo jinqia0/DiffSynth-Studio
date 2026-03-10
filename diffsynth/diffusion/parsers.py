@@ -34,6 +34,7 @@ def add_training_config(parser: argparse.ArgumentParser):
     parser.add_argument("--learning_rate", type=float, default=1e-4, help="Learning rate.")
     parser.add_argument("--num_epochs", type=int, default=1, help="Number of epochs.")
     parser.add_argument("--trainable_models", type=str, default=None, help="Models to train, e.g., dit, vae, text_encoder.")
+    parser.add_argument("--trainable_param_patterns", type=str, default=None, help="Parameter name patterns to train (comma-separated regex patterns). Only applies to models specified in --trainable_models. Example: 'alpha' to train only alpha parameters, '.*' for all parameters.")
     parser.add_argument("--find_unused_parameters", default=False, action="store_true", help="Whether to find unused parameters in DDP.")
     parser.add_argument("--weight_decay", type=float, default=0.01, help="Weight decay.")
     parser.add_argument("--task", type=str, default="sft", required=False, help="Task type.")
@@ -43,6 +44,7 @@ def add_output_config(parser: argparse.ArgumentParser):
     parser.add_argument("--output_path", type=str, default="./models", help="Output save path.")
     parser.add_argument("--remove_prefix_in_ckpt", type=str, default="pipe.dit.", help="Remove prefix in ckpt.")
     parser.add_argument("--save_steps", type=int, default=None, help="Number of checkpoint saving invervals. If None, checkpoints will be saved every epoch.")
+    parser.add_argument("--log_interval", type=int, default=1, help="Loss logging interval in steps. Default is 1 (log every step). Set to 0 to disable.")
     return parser
 
 def add_lora_config(parser: argparse.ArgumentParser):

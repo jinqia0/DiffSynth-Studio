@@ -6,10 +6,11 @@ export PATH="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-mtaigc-live/jinqiao02/en
 # Configuration
 # ============================================================================
 
-OUTPUT_DIR="./models/train/Wan2.1-T2V-1.3B-MaskDualFlow_lora-new"
+OUTPUT_DIR="./models/train/Wan2.1-T2V-1.3B-MaskDualFlow_lora-latent-0.1"
+OUTPUT_DIR="${OUTPUT_DIR}/$(date +'%Y%m%d_%H%M%S')"
 mkdir -p $OUTPUT_DIR
 
-LOG_FILE="${OUTPUT_DIR}/train_$(date +'%Y%m%d_%H%M%S').log"
+LOG_FILE="${OUTPUT_DIR}/train.log"
 
 ACCELERATE_CONFIG="examples/wanvideo/model_training/full/accelerate_config_14B.yaml"
 
@@ -20,7 +21,7 @@ accelerate launch examples/wanvideo/model_training/train.py \
   --extra_inputs "input_mask" \
   --height 480 \
   --width 832 \
-  --num_frames 65 \
+  --num_frames 81 \
   --dataset_repeat 1 \
   --dataset_num_workers 4 \
   --model_paths '[
@@ -36,6 +37,7 @@ accelerate launch examples/wanvideo/model_training/train.py \
   --lora_target_modules ".*(first|second)_mask_branch.*\.(q|k|v|o|ffn\.(0|2))" \
   --lora_rank 32 \
   --task "sft:dual" \
-  --save_steps 300 \
+  --special_mode "dualflow" \
+  --save_steps 500 \
   --output_path $OUTPUT_DIR \
   --use_gradient_checkpointing 2>&1 | tee -a $LOG_FILE

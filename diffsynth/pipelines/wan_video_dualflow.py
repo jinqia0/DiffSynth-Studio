@@ -5,15 +5,6 @@ from tqdm import tqdm
 from .wan_video import WanVideoPipeline, ModelConfig
 from ..models.wan_video_dit_mask_dualflow import WanMaskModelDualFlow
 
-# Global configuration for unified directory structure
-# Base directory for all intermediate results
-BASE_INTERMEDIATE_DIR = "intermediate_results"
-# Experiment name (subfolder under BASE_INTERMEDIATE_DIR)
-# Examples: "training_lora_2", "inference_loss_0.1"
-EXPERIMENT_NAME = "inference_loss_0.1"
-# Whether to save intermediate results (set to False to disable)
-SAVE_INTERMEDIATE = True
-
 
 class WanVideoPipelineDualFlow(WanVideoPipeline):
     """Pipeline for WanMaskModelDualFlow that generates both video and mask.
@@ -55,25 +46,39 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         use_gradient_checkpointing_offload,
         first_frame_latents,
         progress_bar_cmd=tqdm,
+        base_intermediate_dir="intermediate_results",
+        experiment_name="",
+        skip_steps=0,
     ):
         """Denoising loop for dual-flow model.
 
         Simultaneously denoises video and mask latents through separate branches.
-        Saves intermediate results if SAVE_INTERMEDIATE is True.
+        Saves intermediate results if experiment_name is not empty.
+
+        Args:
+            skip_steps: Number of initial timesteps to skip. Default 0 (no skip).
+                       Used when mask_latent_cond is provided with sigma-based interpolation
+                       to match the noise level.
         """
         self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
 
         # Initialize save directory if specified
-        if SAVE_INTERMEDIATE:
-            save_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "saved_data")
-            viz_dir = os.path.join(BASE_INTERMEDIATE_DIR, EXPERIMENT_NAME, "visualization")
+        if experiment_name:
+            save_dir = os.path.join(base_intermediate_dir, experiment_name, "saved_data")
+            viz_dir = os.path.join(base_intermediate_dir, experiment_name, "visualization")
             os.makedirs(save_dir, exist_ok=True)
             os.makedirs(viz_dir, exist_ok=True)
             print(f"Inference intermediate results will be saved to: {save_dir}")
             print(f"Visualization output will be saved to: {viz_dir}")
 
-        for progress_id, timestep in enumerate(progress_bar_cmd(timestep_list)):
+        # Adjust timestep_list if skipping initial steps
+        if skip_steps > 0 and len(timestep_list) > skip_steps:
+            denoise_timestep_list = timestep_list[skip_steps:]
+        else:
+            denoise_timestep_list = timestep_list
+
+        for progress_id, timestep in enumerate(progress_bar_cmd(denoise_timestep_list)):
             # Switch DiT if necessary
             if timestep.item() < switch_DiT_boundary * 1000 and self.dit2 is not None and not models["dit"] is self.dit2:
                 self.load_models_to_device(self.in_iteration_models_2)
@@ -149,7 +154,7 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                 mask_pred = mask_pred_posi
 
             # Save intermediate results before stepping
-            if SAVE_INTERMEDIATE and mask_pred is not None:
+            if experiment_name and mask_pred is not None:
                 # Compute predicted clean latent at timestep 0 (mask_latent_final)
                 # In flow matching: model predicts flow = noise - clean
                 # To recover clean: clean = noisy - sigma * flow
@@ -169,13 +174,13 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
                     pickle.dump(data, f)
 
             # Scheduler step for video latents
-            video_latents = self.scheduler.step(video_pred, timestep_list[progress_id], video_latents)
+            video_latents = self.scheduler.step(video_pred, denoise_timestep_list[progress_id], video_latents)
             if first_frame_latents is not None:
                 video_latents[:, :, 0:1] = first_frame_latents
 
             # Scheduler step for mask latents
             if mask_pred is not None:
-                mask_latents = self.scheduler.step(mask_pred, timestep_list[progress_id], mask_latents)
+                mask_latents = self.scheduler.step(mask_pred, denoise_timestep_list[progress_id], mask_latents)
 
         # VACE (TODO: remove it)
         if vace_reference_image is not None or (animate_pose_video is not None and animate_face_video is not None):
@@ -235,6 +240,12 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         sigma_shift=5.0,
         sliding_window_size=None,
         sliding_window_stride=None,
+        mask_latent_scale=None,
+        mask_latent_cond=None,
+        mask_latent_cond_scale=1.0,
+        mask_denoising_start_step=None,
+        base_intermediate_dir="intermediate_results",
+        experiment_name="",
         **kwargs
     ):
         """Generate video and mask using dual-flow architecture.
@@ -253,6 +264,23 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
             tile_size: Tile size for tiled processing (time, height, width)
             tile_stride: Tile stride for tiled processing
             progress_bar_cmd: Progress bar function
+            mask_latent_scale: Scale factor for mask latents before VAE decoding.
+                               If None or 1.0, no scaling is applied.
+            mask_latent_cond: Optional pre-encoded mask latents to use as initial input.
+                               If provided, noise will be added to these latents instead
+                               of using pure random noise. Shape should be (B, C, T, H, W).
+            mask_latent_cond_scale: Scale factor for mask_latent_cond before adding noise.
+                                    Default is 1.0 (no scaling). Use e.g., 0.1 to reduce
+                                    the conditioning signal strength.
+            mask_denoising_start_step: Timestep index to start mask denoising from.
+                                       If None (default) and mask_latent_cond is provided,
+                                       defaults to 1 (skip first timestep). If mask_latent_cond
+                                       is None, defaults to 0 (start from beginning).
+                                       This parameter controls how many initial timesteps to skip
+                                       in the denoising loop for mask latents.
+            base_intermediate_dir: Base directory for saving intermediate results.
+            experiment_name: Experiment name (subfolder under base_intermediate_dir).
+                             If empty, intermediate results will not be saved.
 
         Returns:
             Tuple of (video, mask):
@@ -261,6 +289,14 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         """
         # Scheduler
         self.scheduler.set_timesteps(num_inference_steps, denoising_strength=1.0, shift=sigma_shift)
+
+        # Determine mask denoising start step
+        if mask_denoising_start_step is None:
+            mask_denoising_start_step = 1 if mask_latent_cond is not None else 0
+        elif mask_denoising_start_step < 0:
+            raise ValueError(f"mask_denoising_start_step must be >= 0, got {mask_denoising_start_step}")
+        elif mask_denoising_start_step >= num_inference_steps:
+            raise ValueError(f"mask_denoising_start_step ({mask_denoising_start_step}) must be < num_inference_steps ({num_inference_steps})")
 
         # Inputs - match original Pipeline structure but without input_mask
         inputs_posi = {
@@ -340,7 +376,38 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
         length = video_latents.shape[2]
         shape = video_latents.shape
         torch.manual_seed(seed)
-        mask_latents = torch.randn(shape, device=self.device, dtype=self.torch_dtype)
+
+        if mask_latent_cond is not None:
+            # Use provided mask latents as conditioning, add noise
+            # Resize or crop to match video_latents shape if needed
+            if mask_latent_cond.shape != video_latents.shape:
+                print("Warning! mask_latent_cond.shape != video_latents.shape")
+                # Simple resize by interpolation if needed
+                import torch.nn.functional as F
+                mask_latent_cond = F.interpolate(
+                    mask_latent_cond,
+                    size=video_latents.shape[2:],  # (T, H, W)
+                    mode='trilinear' if len(mask_latent_cond.shape) == 5 else 'bilinear',
+                    align_corners=False
+                )
+
+            # Apply scale factor to conditioning latents before adding noise
+            if mask_latent_cond_scale != 1.0:
+                mask_latent_cond = mask_latent_cond * mask_latent_cond_scale
+                print(f"Applied mask_latent_cond scale factor: {mask_latent_cond_scale}")
+
+            # Add noise to the conditioning latents
+            noise = torch.randn(shape, device=self.device, dtype=self.torch_dtype)
+            # In flow matching: noisy = clean + sigma * noise
+            # Use sigma from the specified start timestep for interpolation
+            sigma = self.scheduler.sigmas[mask_denoising_start_step].to(dtype=self.torch_dtype, device=self.device)
+            mask_latents = (1 - sigma) * mask_latent_cond + sigma * noise
+
+            print(f"Using mask latent conditioning: added noise with sigma={sigma:.4f} (timestep index {mask_denoising_start_step})")
+            print(f"Mask denoising will start from timestep index {mask_denoising_start_step}")
+        else:
+            # Initialize with pure random noise
+            mask_latents = torch.randn(shape, device=self.device, dtype=self.torch_dtype)
 
         # Denoise with dual flow (timesteps already set above)
         video_latents, mask_latents = self._denoise_dualflow(
@@ -360,6 +427,9 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
             first_frame_latents=first_frame_latents,
             progress_bar_cmd=progress_bar_cmd,
+            base_intermediate_dir=base_intermediate_dir,
+            experiment_name=experiment_name,
+            skip_steps=mask_denoising_start_step,
         )
 
         # Post-processing
@@ -373,6 +443,11 @@ class WanVideoPipelineDualFlow(WanVideoPipeline):
 
         # Decode mask
         # Mask latents are in same format as video latents, decode similarly
+
+        # Apply scale factor to mask latents before VAE decoding if specified
+        if mask_latent_scale is not None and mask_latent_scale != 1.0:
+            mask_latents = mask_latents * mask_latent_scale
+
         mask = self.vae.decode(
             mask_latents,
             device=self.device,
